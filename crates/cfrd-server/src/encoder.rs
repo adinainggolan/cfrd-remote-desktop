@@ -255,6 +255,7 @@ struct H264State {
 /// - `VideoCodec::Mjpeg` (classic full-frame JPEG)
 pub struct SessionEncoder {
     settings: StreamSettings,
+    viewport_cap: Option<(u32, u32)>,
     h264: Option<H264State>,
     last_hash: u64,
     last_sent_at: Instant,
@@ -277,6 +278,7 @@ impl SessionEncoder {
     pub fn new(settings: StreamSettings) -> Self {
         Self {
             settings: settings.clamped(),
+            viewport_cap: None,
             h264: None,
             last_hash: 0,
             last_sent_at: Instant::now() - Duration::from_secs(10),
@@ -315,6 +317,25 @@ impl SessionEncoder {
             }
             self.last_hash = 0;
         }
+        true
+    }
+
+    /// Adapt outgoing stream resolution dynamically to fit the client's active screen size
+    /// (preserving host aspect ratio, clamped to even pixel dimensions). Pass `(0, 0)` to disable.
+    pub fn set_client_viewport(&mut self, width: u32, height: u32) -> bool {
+        let next = if width >= 160 && height >= 160 {
+            Some((width.min(7680) & !1, height.min(4320) & !1))
+        } else {
+            None
+        };
+        if next == self.viewport_cap {
+            return false;
+        }
+        self.viewport_cap = next;
+        self.h264 = None;
+        self.prev_w = 0;
+        self.prev_h = 0;
+        self.last_hash = 0;
         true
     }
 
@@ -364,12 +385,30 @@ impl SessionEncoder {
     }
 
     fn prepare_scaled(&mut self, raw: &RawI420Frame) -> (u32, u32, bool) {
-        if self.settings.scale_percent >= 100 {
-            return (raw.width, raw.height, false);
+        let mut dst_w = if self.settings.scale_percent >= 100 {
+            raw.width
+        } else {
+            (((raw.width as u64 * self.settings.scale_percent as u64) / 100).max(64) & !1) as u32
+        };
+        let mut dst_h = if self.settings.scale_percent >= 100 {
+            raw.height
+        } else {
+            (((raw.height as u64 * self.settings.scale_percent as u64) / 100).max(64) & !1) as u32
+        };
+
+        if let Some((vp_w, vp_h)) = self.viewport_cap {
+            let sx = vp_w as f64 / dst_w.max(2) as f64;
+            let sy = vp_h as f64 / dst_h.max(2) as f64;
+            let fit = sx.min(sy).min(1.0);
+            if fit < 0.985 {
+                dst_w = (((dst_w as f64 * fit).round() as u32).clamp(160, raw.width)) & !1;
+                dst_h = (((dst_h as f64 * fit).round() as u32).clamp(160, raw.height)) & !1;
+            }
         }
 
-        let dst_w = (((raw.width as u64 * self.settings.scale_percent as u64) / 100).max(64) & !1) as u32;
-        let dst_h = (((raw.height as u64 * self.settings.scale_percent as u64) / 100).max(64) & !1) as u32;
+        if dst_w >= raw.width && dst_h >= raw.height {
+            return (raw.width, raw.height, false);
+        }
 
         scale_plane_nearest(
             &raw.y,

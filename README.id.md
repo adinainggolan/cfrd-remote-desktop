@@ -62,6 +62,15 @@ Baik **Server** (perangkat yang di-remote) maupun **Client** (perangkat pengenda
 
 ## Fitur Utama
 
+- **Multibahasa (`ID` | `EN` | `中文`)**: Pengganti bahasa instan (Bahasa Indonesia, English, 中文) di Client Desktop, Android Client, dan Android Server APK lengkap dengan pemuat font CJK otomatis.
+- **Start on OS Boot (Mulai Otomatis Saat Startup)**: 1 perintah untuk memasang auto-start server (`--install-autostart`, `--uninstall-autostart`, `--autostart-status`) di **Ubuntu (`systemd --user`)**, **Windows (Registry Startup)**, **macOS (`LaunchAgent`)**, serta checkbox **Start on Boot** di **Android Server APK**.
+- **Toolbar Gabungan Bisa Disembunyikan, D-Pad & Resolusi Adaptif**:
+  - Toolbar tunggal 1 baris yang bisa digeser kanan-kiri; sembunyikan/munculkan lewat tombol `▲`, pintasan `Ctrl+Shift+H` (desktop), atau geser dari tepi atas / tap 4 jari (Android) lengkap dengan notifikasi panduan otomatis.
+  - **D-Pad melayang (`▲ ▼ ◀ ▶` + `●` Enter)** di sudut kanan bawah untuk navigasi mudah di HP/tablet.
+  - **Resolusi Adaptif Otomatis**: layar server menyesuaikan ukuran layar/orientasi client secara dinamis + mode **Layar Penuh (Fullscreen)** di Android.
+- **About Developer, Notifikasi Auto-Update & Bug Reporter GitHub**:
+  - Cek otomatis **GitHub Releases** di background dengan notifikasi & tombol unduh 1-klik sesuai OS pada Client, Server Desktop, maupun Android Server APK.
+  - **Bug Reporter** bawaan yang langsung membuka form **GitHub Issues** terisi otomatis dengan info diagnostik sistem (dijamin tanpa password atau token).
 - **Dua Jalur Koneksi — Cloudflare Tunnel & Tailscale Mesh**:
   - **Cloudflare Tunnel (`--tunnel quick` / `named`)**: Tanpa setup tambahan di sisi client, tembus firewall lewat `wss://`.
   - **Tailscale Direct P2P (`--tunnel tailscale`)**: Bind eksklusif ke IPv4 Tailscale host (`100.64.0.0/10`, tidak terekspos ke LAN) untuk streaming P2P WireGuard ultra-cepat — atau tambahkan `--tailscale-serve` untuk alamat TLS `wss://<mesin>.ts.net/ws`.

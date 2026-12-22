@@ -1,4 +1,4 @@
-# Panduan Pengguna Lengkap — CFRD v0.4.1
+# Panduan Pengguna Lengkap — CFRD v0.5.0
 
 **Bahasa:** [English](USER_MANUAL.md) | **Bahasa Indonesia** | [Kembali ke README](../README.id.md)
 
@@ -36,7 +36,7 @@ CFRD terdiri dari dua aplikasi terpisah:
 - **Server (`cfrd-server` / `CFRD Server` APK)**: dipasang di perangkat **yang ingin dikendalikan**.
 - **Client (`cfrd-client` / `CFRD Remote` APK)**: dipasang di perangkat **yang Anda pegang untuk mengendalikan**.
 
-> **Penting:** Mulai versi `v0.4.0` ke atas, CFRD memakai **Protocol v2** (PBKDF2-HMAC-SHA256). Pastikan Server dan Client sama-sama versi **`v0.4.0` atau `v0.4.1`**.
+> **Penting:** Mulai versi `v0.4.0` ke atas, CFRD memakai **Protocol v2** (PBKDF2-HMAC-SHA256). Pastikan Server dan Client sama-sama versi **`v0.4.0+` (disarankan `v0.5.0`)**.
 
 ### Perbandingan Jalur Koneksi
 
@@ -52,7 +52,9 @@ CFRD terdiri dari dua aplikasi terpisah:
 
 ## 2. Panduan Instalasi & Menjalankan Server
 
-Unduh binary versi terbaru (`v0.4.1`) dari halaman [**GitHub Releases**](https://github.com/adinainggolan/cfrd-remote-desktop/releases/latest).
+Unduh binary versi terbaru (`v0.5.0`) dari halaman [**GitHub Releases**](https://github.com/adinainggolan/cfrd-remote-desktop/releases/latest).
+
+> **Mulai Otomatis Saat OS Boot (`v0.5.0`):** Di **Ubuntu, Windows, atau macOS**, jalankan `cfrd-server --password "PasswordKuat123!" --tunnel tailscale --install-autostart` untuk mendaftarkan auto-start saat perangkat menyala (cek dengan `--autostart-status`, hapus dengan `--uninstall-autostart`). Di **Android Server APK**, cukup centang **Start on Boot**.
 
 ### 2.1 Server Ubuntu / Linux
 
@@ -290,11 +292,13 @@ Anda bisa mengganti codec dan kualitas secara langsung dari toolbar atas (atau m
 | Masalah / Pesan Error | Penyebab | Solusi |
 |---|---|---|
 | **`error code: 502`** saat akses domain Cloudflare | `cfrd-server` belum jalan atau port di Zero Trust salah | Pastikan `cfrd-server` aktif di port `8443` dan Public Hostname di Cloudflare mengarah ke `HTTP` → `127.0.0.1:8443`. |
-| **`Protocol version mismatch (server=2, client=1)`** | Versi Server & Client tidak sama (`v0.3.x` vs `v0.4.x`) | Perbarui **Server dan Client** ke versi yang sama (`v0.4.1`). |
+| **`Protocol version mismatch (server=2, client=1)`** | Versi Server & Client tidak sama (`v0.3.x` vs `v0.4.x`/`v0.5.x`) | Perbarui **Server dan Client** ke versi yang sama (`v0.5.0`). |
 | **Layar patah-patah / lambat** | Bandwidth internet terbatas atau codec MJPEG aktif | Ganti codec ke **H.264 Video** dan pilih preset **Mode Lancar (Q50 / 75%)**, atau gunakan **Tailscale Direct P2P**. |
 | **Android 13/14/15: tombol Accessibility CFRD Server abu-abu** | Proteksi sideload Android (*Restricted Settings*) | Buka **Info Aplikasi CFRD Server → menu ⋮ kanan atas → Izinkan setelan terbatas**, lalu aktifkan kembali **CFRD Remote Control**. |
 | **Android Server berhenti setelah beberapa menit di background** | Penghemat baterai Android mematikan service | Buka **Info Aplikasi CFRD Server → Baterai → Tidak dibatasi (*Unrestricted*)**. |
 | **macOS: *"CFRD Remote is damaged / cannot be opened"*** | Karantina Gatekeeper untuk aplikasi *ad-hoc signed* | Jalankan `xattr -cr "/Applications/CFRD Remote.app"` (atau `xattr -cr ./cfrd-server-macos-universal`) di Terminal. |
 | **Ubuntu Wayland gagal inisialisasi / layar hitam** | Portal desktop belum disetujui atau dijalankan dari SSH tanpa sesi grafis | Jalankan dari terminal di dalam sesi desktop Ubuntu (bukan SSH kosong) dan klik **Share** pada popup portal. |
 | **Tailscale peer tidak muncul di Client** | Tailscale belum login atau CLI belum terpasang | Jalankan `tailscale up` pada perangkat, lalu klik **Refresh Peer** (di Android, ketik IP `100.x.y.z` secara manual). |
-| **Tombol `Shift` / `Ctrl` / `?` tidak berfungsi di Tablet Android** | Menggunakan APK Client lama (`<= v0.3.0`) | Install ulang `cfrd-client-android-arm64.apk` versi **`v0.4.1`**. |
+| **Tombol `Shift` / `Ctrl` / `?` tidak berfungsi di Tablet Android** | Menggunakan APK Client lama (`<= v0.3.0`) | Install ulang `cfrd-client-android-arm64.apk` versi **`v0.5.0`**. |
+| **Toolbar tersembunyi saat sesi remote** | HUD disembunyikan lewat `▲` / `Ctrl+Shift+H` | Tekan **`Ctrl+Shift+H`** (desktop), atau **geser dari tepi atas / tap pegangan atas / tap 4 jari** (Android). |
+| **Menemukan bug?** | Ingin melapor ke developer | Klik **Laporkan Bug** di layar Login, Menu sesi, About Developer, atau bagian bawah Android Server untuk langsung mengirim **GitHub Issue** terisi otomatis. |

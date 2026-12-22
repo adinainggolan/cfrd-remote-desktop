@@ -19,10 +19,26 @@ async fn main() -> Result<()> {
 
     let mut cfg = ServerConfig::parse();
 
+    if cfg.autostart_status {
+        println!("{}", cfrd_server::autostart::autostart_status());
+        return Ok(());
+    }
+    if cfg.uninstall_autostart {
+        let msg = cfrd_server::autostart::uninstall_autostart()?;
+        println!("{msg}");
+        return Ok(());
+    }
+
     let password = match cfg.password.clone() {
         Some(p) if !p.trim().is_empty() => p,
         _ => generate_password(),
     };
+
+    if cfg.install_autostart {
+        let msg = cfrd_server::autostart::install_autostart(&cfg, &password)?;
+        println!("{msg}");
+        return Ok(());
+    }
 
     let initial_settings = StreamSettings {
         codec: cfg.codec.into(),
@@ -63,8 +79,9 @@ async fn main() -> Result<()> {
     // 4. Start Cloudflare Tunnel (Quick / Named / None)
     let mut tunnel = TunnelGuard::start(&cfg).await?;
 
-    // 5. Print clear connection instructions for the Windows client
+    // 5. Print clear connection instructions & spawn background GitHub update check
     print_startup_banner(&cfg, &backend_name, &password, &tunnel);
+    spawn_github_update_check();
 
     // 6. Run server until Ctrl+C / SIGTERM
     let file_policy = cfrd_server::files::FilePolicy {
@@ -144,6 +161,66 @@ fn print_startup_banner(
     println!("  Tekan Ctrl+C untuk menghentikan server dan tunnel.");
     println!("==================================================================");
     println!();
+}
+
+fn spawn_github_update_check() {
+    tokio::spawn(async {
+        let cur = env!("CARGO_PKG_VERSION");
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            tokio::process::Command::new("curl")
+                .args([
+                    "-fsSL",
+                    "--max-time",
+                    "5",
+                    "-H",
+                    "Accept: application/vnd.github+json",
+                    "-H",
+                    &format!("User-Agent: CFRD-Server/{cur}"),
+                    "https://api.github.com/repos/adinainggolan/cfrd-remote-desktop/releases/latest",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .output(),
+        )
+        .await;
+
+        let Ok(Ok(out)) = output else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            return;
+        };
+        let Some(tag) = val.get("tag_name").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let parse = |s: &str| -> Option<(u32, u32, u32)> {
+            let clean = s.trim().trim_start_matches(['v', 'V']);
+            let core = clean.split(['-', '+']).next()?;
+            let mut it = core.split('.');
+            Some((
+                it.next()?.parse().ok()?,
+                it.next().unwrap_or("0").parse().ok()?,
+                it.next().unwrap_or("0").parse().ok()?,
+            ))
+        };
+        if let (Some(latest), Some(current)) = (parse(tag), parse(cur)) {
+            if latest > current {
+                let url = val
+                    .get("html_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("https://github.com/adinainggolan/cfrd-remote-desktop/releases/latest");
+                info!("==================================================================");
+                info!("[AUTO-UPDATE] Versi baru CFRD {tag} tersedia (saat ini v{cur})!");
+                info!("[AUTO-UPDATE] Unduh di: {url}");
+                info!("==================================================================");
+            }
+        }
+    });
 }
 
 async fn shutdown_signal() {

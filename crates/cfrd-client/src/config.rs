@@ -3,10 +3,16 @@ use std::path::PathBuf;
 use cfrd_protocol::{StreamSettings, VideoCodec};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::Language;
+
 const CURRENT_PROFILE_VERSION: u8 = 4;
 
 fn default_true() -> bool {
     true
+}
+
+fn default_dpad() -> bool {
+    cfg!(target_os = "android")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -67,6 +73,12 @@ pub struct ClientProfile {
     #[serde(default = "default_true")]
     pub auto_clipboard_sync: bool,
     #[serde(default)]
+    pub language: Language,
+    #[serde(default = "default_true")]
+    pub auto_resolution: bool,
+    #[serde(default = "default_dpad")]
+    pub show_dpad: bool,
+    #[serde(default)]
     pub saved_profiles: Vec<SavedServerProfile>,
     #[serde(default)]
     pub active_profile_id: Option<String>,
@@ -90,6 +102,9 @@ impl Default for ClientProfile {
             fit_to_window: true,
             auto_reconnect: true,
             auto_clipboard_sync: true,
+            language: Language::Id,
+            auto_resolution: true,
+            show_dpad: default_dpad(),
             saved_profiles: vec![primary],
             active_profile_id: Some(active_id),
             config_dir: None,

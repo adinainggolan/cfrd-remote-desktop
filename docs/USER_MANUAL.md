@@ -1,4 +1,4 @@
-# Complete User Manual — CFRD v0.4.1
+# Complete User Manual — CFRD v0.5.0
 
 **Language:** **English** | [Bahasa Indonesia](USER_MANUAL.id.md) | [Back to README](../README.md)
 
@@ -36,7 +36,7 @@ CFRD consists of two applications:
 - **Server (`cfrd-server` / `CFRD Server` APK)**: runs on the device **you want to view and control**.
 - **Client (`cfrd-client` / `CFRD Remote` APK)**: runs on the device **you use to connect and control**.
 
-> **Version Compatibility:** `v0.4.0+` uses **Protocol v2** (PBKDF2-HMAC-SHA256). Make sure both Server and Client are running **`v0.4.0` or `v0.4.1`**.
+> **Version Compatibility:** `v0.4.0+` uses **Protocol v2** (PBKDF2-HMAC-SHA256). Make sure both Server and Client are running **`v0.4.0+` (recommended `v0.5.0`)**.
 
 ### Transport Comparison
 
@@ -52,7 +52,9 @@ CFRD consists of two applications:
 
 ## 2. Server Setup & Operation
 
-Download the latest release (`v0.4.1`) from [**GitHub Releases**](https://github.com/adinainggolan/cfrd-remote-desktop/releases/latest).
+Download the latest release (`v0.5.0`) from [**GitHub Releases**](https://github.com/adinainggolan/cfrd-remote-desktop/releases/latest).
+
+> **Auto-Start on Boot (`v0.5.0`):** On **Ubuntu, Windows, or macOS**, run `cfrd-server --password "StrongPassword123!" --tunnel tailscale --install-autostart` to register automatic startup on OS boot (check status with `--autostart-status`, remove with `--uninstall-autostart`). On **Android Server APK**, enable the **Start on Boot** checkbox.
 
 ### 2.1 Ubuntu / Linux Server
 
@@ -289,11 +291,13 @@ Switch codecs and presets live from the top HUD (or **Menu** on Android) without
 | Issue / Error | Cause | Fix |
 |---|---|---|
 | **`error code: 502`** on Cloudflare hostname | `cfrd-server` is not running or wrong target port | Start `cfrd-server` on port `8443` and verify Cloudflare Public Hostname points to `HTTP` → `127.0.0.1:8443`. |
-| **`Protocol version mismatch (server=2, client=1)`** | Mismatched `v0.3.x` and `v0.4.x` binaries | Update both **Server and Client** to **`v0.4.1`**. |
+| **`Protocol version mismatch (server=2, client=1)`** | Mismatched `v0.3.x` and `v0.4.x`/`v0.5.x` binaries | Update both **Server and Client** to **`v0.5.0`**. |
 | **Choppy / laggy video** | Limited bandwidth or MJPEG selected | Switch live to **H.264 Video** (*Smooth Mode: Q50 / 75%*), or switch to **Tailscale Direct P2P**. |
 | **Android 13/14/15: Accessibility toggle greyed out** | Android sideload *Restricted Settings* guard | Open **App Info → CFRD Server → ⋮ (top-right) → Allow restricted settings**, then enable **CFRD Remote Control**. |
 | **Android Server stops in background** | Aggressive OEM battery optimization | Set **App Info → CFRD Server → Battery → Unrestricted**. |
 | **macOS: *"CFRD Remote is damaged / cannot be opened"*** | Gatekeeper quarantine on *ad-hoc* signed bundle | Run `xattr -cr "/Applications/CFRD Remote.app"` (or `xattr -cr ./cfrd-server-macos-universal`). |
 | **Ubuntu Wayland black screen / portal error** | Portal not approved or launched from headless SSH | Launch from a terminal inside the active desktop session and click **Share** on the portal prompt. |
 | **Tailscale peers not listed in Client** | Tailscale daemon stopped or CLI missing | Run `tailscale up` and click **Refresh Peer** (on Android Client, type the `100.x.y.z` IP directly). |
-| **Tablet keyboard `Shift` / `Ctrl` / `?` not working** | Older Android Client APK (`<= v0.3.0`) | Upgrade to `cfrd-client-android-arm64.apk` **`v0.4.1`**. |
+| **Tablet keyboard `Shift` / `Ctrl` / `?` not working** | Older Android Client APK (`<= v0.3.0`) | Upgrade to `cfrd-client-android-arm64.apk` **`v0.5.0`**. |
+| **Toolbar hidden during session** | HUD collapsed via `▲` / `Ctrl+Shift+H` | Press **`Ctrl+Shift+H`** (desktop), or **swipe down from the top edge / tap the top pull bar / 4-finger tap** (Android). |
+| **Found a bug?** | Need to report an issue | Click **Report Bug** in the Login header, Session Menu, About Developer, or Android Server footer to send a pre-filled **GitHub Issue** directly. |

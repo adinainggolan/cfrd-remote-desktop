@@ -45,6 +45,8 @@ pub struct ViewportGesture {
     pub pending_long_press: bool,
     /// Triggered by a 3-finger quick tap to toggle the on-screen Quick-Type keyboard.
     pub toggle_keyboard: bool,
+    /// Triggered by swiping down from the top edge or a 4-finger tap to show/toggle the HUD toolbar.
+    pub toggle_hud: bool,
     /// True if a live keyboard event consumed active sticky modifiers (Ctrl/Shift/Alt).
     pub consumed_sticky_modifiers: bool,
 }
@@ -59,6 +61,7 @@ impl Default for ViewportGesture {
             long_press_charge: None,
             pending_long_press: false,
             toggle_keyboard: false,
+            toggle_hud: false,
             consumed_sticky_modifiers: false,
         }
     }
@@ -264,6 +267,7 @@ impl InputTranslator {
             TouchPointerMode::LeftClick,
             false,
             egui::Modifiers::NONE,
+            None,
         );
         events
     }
@@ -280,6 +284,7 @@ impl InputTranslator {
         pointer_mode: TouchPointerMode,
         is_zoomed: bool,
         sticky_mods: egui::Modifiers,
+        blocked_overlay_rect: Option<egui::Rect>,
     ) -> (Vec<InputEvent>, ViewportGesture) {
         let mut out = Vec::new();
         let mut gesture = ViewportGesture::default();
@@ -325,6 +330,7 @@ impl InputTranslator {
                             image_rect,
                             pointer_mode,
                             is_zoomed,
+                            blocked_overlay_rect,
                             &mut out,
                             &mut gesture,
                         );
@@ -375,7 +381,13 @@ impl InputTranslator {
                         pressed,
                         ..
                     } if !suppress_synthetic_mouse => {
-                        let in_canvas = viewport_rect.contains(*pos) && image_rect.contains(*pos);
+                        let over_overlay = blocked_overlay_rect.is_some_and(|r| r.contains(*pos));
+                        if *pressed && over_overlay {
+                            continue;
+                        }
+                        let in_canvas = !over_overlay
+                            && viewport_rect.contains(*pos)
+                            && image_rect.contains(*pos);
                         if *button == egui::PointerButton::Primary {
                             if *pressed
                                 && matches!(
@@ -752,12 +764,15 @@ impl InputTranslator {
         image_rect: egui::Rect,
         pointer_mode: TouchPointerMode,
         is_zoomed: bool,
+        blocked_overlay_rect: Option<egui::Rect>,
         out: &mut Vec<InputEvent>,
         gesture: &mut ViewportGesture,
     ) {
         match phase {
             egui::TouchPhase::Start => {
-                if !viewport_rect.contains(pos) {
+                if !viewport_rect.contains(pos)
+                    || blocked_overlay_rect.is_some_and(|r| r.contains(pos))
+                {
                     return;
                 }
                 self.active_touches.insert(id, pos);
@@ -846,6 +861,19 @@ impl InputTranslator {
                     let delta = pos - st.last_pos;
                     st.last_pos = pos;
                     let moved_dist = pos.distance(st.start_pos);
+
+                    // Top-edge swipe-down gesture -> reveal/toggle hidden HUD toolbar!
+                    if !st.dragging
+                        && !st.left_button_down
+                        && st.start_pos.y <= viewport_rect.top() + 30.0
+                        && (pos.y - st.start_pos.y) >= 42.0
+                        && (pos.x - st.start_pos.x).abs() <= 64.0
+                    {
+                        st.dragging = true;
+                        st.right_clicked = true; // suppress tap/click on release
+                        gesture.toggle_hud = true;
+                        return;
+                    }
 
                     // Double-tap-and-drag works in LeftClick AND Pan modes!
                     let want_left_drag = pointer_mode == TouchPointerMode::LeftClick
@@ -946,13 +974,20 @@ impl InputTranslator {
                                 });
                                 gesture.visual_feedback =
                                     Some((mt.start_center, TouchVisualKind::RightClick));
-                            } else if mt.max_fingers >= 3
+                            } else if mt.max_fingers == 3
                                 && !mt.pinch_unlocked
                                 && elapsed_ms <= THREE_FINGER_TAP_MAX_MS
                                 && mt.max_center_move <= 26.0
                             {
                                 // 3-finger quick tap -> Toggle Quick-Type Keyboard!
                                 gesture.toggle_keyboard = true;
+                            } else if mt.max_fingers >= 4
+                                && !mt.pinch_unlocked
+                                && elapsed_ms <= THREE_FINGER_TAP_MAX_MS
+                                && mt.max_center_move <= 32.0
+                            {
+                                // 4-finger quick tap -> Toggle hidden HUD toolbar!
+                                gesture.toggle_hud = true;
                             }
                         }
                         self.multi_touch = None;
@@ -1521,6 +1556,7 @@ mod tests {
                 TouchPointerMode::LeftClick,
                 false,
                 egui::Modifiers::NONE,
+                None,
             );
             tap_events = ev;
         });
@@ -1585,6 +1621,7 @@ mod tests {
                 TouchPointerMode::LeftClick,
                 false,
                 egui::Modifiers::NONE,
+                None,
             );
             right_ev = ev;
         });
@@ -1664,6 +1701,7 @@ mod tests {
                 TouchPointerMode::LeftClick,
                 false,
                 egui::Modifiers::NONE,
+                None,
             );
             pinch_events = ev;
             pinch_gesture = g;
@@ -1731,6 +1769,7 @@ mod tests {
                 TouchPointerMode::LeftClick,
                 false,
                 egui::Modifiers::NONE,
+                None,
             );
             scroll_ev = ev;
         });
@@ -1798,6 +1837,7 @@ mod tests {
                 TouchPointerMode::LeftClick,
                 false,
                 egui::Modifiers::NONE,
+                None,
             );
             kb_toggled = g.toggle_keyboard;
         });
@@ -1843,6 +1883,7 @@ mod tests {
                 TouchPointerMode::LeftClick,
                 false,
                 egui::Modifiers::NONE,
+                None,
             );
             ev1 = ev;
         });
@@ -1894,6 +1935,7 @@ mod tests {
                 TouchPointerMode::LeftClick,
                 false,
                 egui::Modifiers::NONE,
+                None,
             );
             ev2 = ev;
             g2 = g;
@@ -1958,6 +2000,7 @@ mod tests {
                 TouchPointerMode::LeftClick,
                 false,
                 egui::Modifiers::NONE,
+                None,
             );
             q_ev = ev;
         });
@@ -2002,6 +2045,7 @@ mod tests {
                 TouchPointerMode::LeftClick,
                 false,
                 egui::Modifiers::NONE,
+                None,
             );
             phys_ev = ev;
         });
@@ -2044,6 +2088,7 @@ mod tests {
                 TouchPointerMode::LeftClick,
                 false,
                 sticky_ctrl,
+                None,
             );
             c_ev = ev;
             consumed = g.consumed_sticky_modifiers;

@@ -62,6 +62,15 @@ Both **Server** (host to be controlled) and **Client** (viewer/controller) are s
 
 ## Key Features
 
+- **Multilanguage UI (`ID` | `EN` | `中文`)**: Instant language switcher across Desktop Client, Android Client, and Android Server APK with automatic OS CJK font loading.
+- **Start on OS Boot (Auto-Start)**: 1-command server auto-start installer (`--install-autostart`, `--uninstall-autostart`, `--autostart-status`) supporting **Ubuntu (`systemd --user`)**, **Windows (Startup Registry + hidden launcher)**, **macOS (`LaunchAgent`)**, plus **Android Boot Receiver** toggle in `CFRD Server` APK.
+- **Unified Hideable Toolbar, Floating D-Pad & Dynamic Viewport Scaling**:
+  - Compact single-row scrollable HUD combining all controls; hide/show via `▲`, `Ctrl+Shift+H` (desktop), or top-edge swipe-down / 4-finger tap (Android) with an auto-fading hint notification.
+  - Floating bottom-right **D-Pad (`▲ ▼ ◀ ▶` + `●` Enter)** for effortless navigation on phones and tablets.
+  - **Dynamic Resolution Adaptation**: automatically matches the remote stream resolution to the client's viewport/orientation + true **Android Fullscreen** mode.
+- **About Developer, Auto-Update Notification & GitHub Bug Reporter**:
+  - Automatic background check against **GitHub Releases** with 1-click platform-matched update downloads in Client, Desktop Server, and Android Server APK.
+  - Built-in **Bug Reporter** that opens a pre-filled **GitHub Issue** with automatic sanitized diagnostics (never includes passwords or tokens).
 - **Dual Transport — Cloudflare Tunnel & Tailscale Mesh**:
   - **Cloudflare Tunnel (`--tunnel quick` / `named`)**: Zero client-side setup, works through any corporate firewall via `wss://`.
   - **Tailscale Direct P2P (`--tunnel tailscale`)**: Binds directly to the host's Tailscale IPv4 (`100.64.0.0/10`, zero LAN exposure) for ultra-low-latency direct WireGuard streaming — or pass `--tailscale-serve` for automatic `wss://<machine>.ts.net/ws` TLS inside your tailnet.

@@ -119,4 +119,16 @@ pub struct ServerConfig {
     /// Disable remote file listing, upload, and download completely
     #[arg(long, default_value_t = false, env = "CFRD_DISABLE_FILE_TRANSFER")]
     pub disable_file_transfer: bool,
+
+    /// Install & enable OS auto-start on boot/login (Ubuntu systemd, Windows Registry, macOS LaunchAgent)
+    #[arg(long, default_value_t = false)]
+    pub install_autostart: bool,
+
+    /// Disable & remove OS auto-start entry
+    #[arg(long, default_value_t = false)]
+    pub uninstall_autostart: bool,
+
+    /// Show current OS auto-start status and exit
+    #[arg(long, default_value_t = false)]
+    pub autostart_status: bool,
 }

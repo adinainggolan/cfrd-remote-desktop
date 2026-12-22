@@ -275,6 +275,9 @@ pub extern "system" fn Java_com_cfrd_server_NativeServer_nativeStartServer<'loca
             Some(std::path::PathBuf::from(home_dir_str.trim()))
         },
         disable_file_transfer: false,
+        install_autostart: false,
+        uninstall_autostart: false,
+        autostart_status: false,
     };
 
     std::thread::Builder::new()

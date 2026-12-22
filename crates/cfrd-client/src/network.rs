@@ -39,6 +39,10 @@ pub enum NetworkCommand {
     Input(InputEvent),
     DoubleClick,
     UpdateSettings(StreamSettings),
+    SetViewport {
+        width: u32,
+        height: u32,
+    },
     LockSession,
     UnlockSession(String),
     ClipboardSet(String),
@@ -593,6 +597,12 @@ async fn run_session(
                     }
                     Some(NetworkCommand::UpdateSettings(s)) => {
                         let msg = ClientMessage::UpdateSettings(s.clamped());
+                        if let Err(e) = ws_tx.send(Message::Binary(msg.to_bytes()?)).await {
+                            break Err(e.into());
+                        }
+                    }
+                    Some(NetworkCommand::SetViewport { width, height }) => {
+                        let msg = ClientMessage::SetClientViewport { width, height };
                         if let Err(e) = ws_tx.send(Message::Binary(msg.to_bytes()?)).await {
                             break Err(e.into());
                         }

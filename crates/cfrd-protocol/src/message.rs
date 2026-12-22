@@ -209,6 +209,12 @@ pub enum ClientMessage {
         transfer_id: u64,
         remote_path: String,
     },
+    /// Inform server of the client viewport pixel size so stream resolution adapts dynamically
+    /// (`width == 0 || height == 0` disables viewport cap and restores full scale).
+    SetClientViewport {
+        width: u32,
+        height: u32,
+    },
 }
 
 fn bincode_decode_options() -> impl bincode::Options {

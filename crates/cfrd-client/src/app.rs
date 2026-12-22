@@ -8,12 +8,18 @@ use tokio::sync::mpsc;
 
 use crate::clipboard;
 use crate::config::{ClientProfile, ConnectionMode};
+use crate::i18n::{install_cjk_fallback_font, Language};
 use crate::input::{InputTranslator, TouchPointerMode, TouchVisualKind};
 use crate::network::{
     spawn_network_session, ConnectParams, FrameQueue, FrameUpdate, NetworkCommand, NetworkEvent,
 };
 use crate::tailscale::{
     build_peer_ws_url, query_local_tailscale_status, TailscaleStatus,
+};
+use crate::updater::{
+    build_github_issue_url, check_github_update, format_bug_report_markdown, open_external_url,
+    BugReportDraft, UpdateCheckState, UpdateInfo, DEVELOPER_HANDLE, DEVELOPER_NAME, GITHUB_URL,
+    KOFI_URL, PAYPAL_URL, RELEASES_URL,
 };
 use crate::PlatformHooks;
 
@@ -92,6 +98,7 @@ pub struct CfrdApp {
     hooks: PlatformHooks,
     frame_text_edit_focused: bool,
     was_text_edit_focused: bool,
+    #[allow(dead_code)]
     show_touch_bar: bool,
     show_quick_type: bool,
     focus_quick_type_next: bool,
@@ -143,6 +150,23 @@ pub struct CfrdApp {
     tailscale_port: u16,
     tailscale_use_serve_https: bool,
     tailscale_initial_queried: bool,
+
+    // Unified hideable HUD, toast notification & dynamic viewport resolution
+    hud_hidden: bool,
+    hud_toast: Option<(String, Instant)>,
+    last_sent_viewport: Option<(u32, u32)>,
+    pending_viewport: Option<((u32, u32), Instant)>,
+
+    // GitHub Auto-Update, About Developer & Bug Reporter panels
+    update_state: Arc<Mutex<UpdateCheckState>>,
+    update_banner_dismissed: bool,
+    show_about_panel: bool,
+    show_bug_report_panel: bool,
+    bug_title: String,
+    bug_description: String,
+    bug_category: usize,
+    bug_include_sysinfo: bool,
+    bug_feedback_msg: Option<String>,
 }
 
 impl CfrdApp {
@@ -155,6 +179,7 @@ impl CfrdApp {
         cc.egui_ctx.options_mut(|o| {
             o.zoom_with_keyboard = false;
         });
+        install_cjk_fallback_font(&cc.egui_ctx);
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -240,9 +265,786 @@ impl CfrdApp {
             tailscale_port: 8443,
             tailscale_use_serve_https: false,
             tailscale_initial_queried: false,
+            hud_hidden: false,
+            hud_toast: None,
+            last_sent_viewport: None,
+            pending_viewport: None,
+            update_state: Arc::new(Mutex::new(UpdateCheckState::Idle)),
+            update_banner_dismissed: false,
+            show_about_panel: false,
+            show_bug_report_panel: false,
+            bug_title: String::new(),
+            bug_description: String::new(),
+            bug_category: 0,
+            bug_include_sysinfo: true,
+            bug_feedback_msg: None,
         };
         app.refresh_local_dir();
+        app.trigger_update_check(&cc.egui_ctx);
         app
+    }
+
+    fn open_url(&self, ctx: &egui::Context, url: &str) {
+        if let Some(hook) = &self.hooks.open_url {
+            hook(url);
+            return;
+        }
+        if !open_external_url(url) {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
+    }
+
+    fn build_bug_report_draft(&self) -> BugReportDraft {
+        const CATEGORIES: [&str; 5] = [
+            "Connection / Tunnel",
+            "Display / FPS / Resolution",
+            "Keyboard / Touch / Mouse",
+            "Clipboard / File Transfer",
+            "Auto-Start / UI / Other",
+        ];
+        let cat = CATEGORIES
+            .get(self.bug_category)
+            .copied()
+            .unwrap_or("General");
+        let conn_state = match &self.state {
+            ConnectionState::Disconnected => "Disconnected".to_string(),
+            ConnectionState::Connecting(_) => "Connecting".to_string(),
+            ConnectionState::Connected {
+                display_backend, ..
+            } => format!("Connected ({display_backend})"),
+        };
+        let last_err = if self.is_error {
+            self.status_message.clone()
+        } else {
+            None
+        };
+        let transport = match self.profile.connection_mode {
+            ConnectionMode::Cloudflare => "Cloudflare Tunnel",
+            ConnectionMode::Tailscale => "Tailscale Direct P2P",
+        };
+        let display_info = if self.frame_size.0 > 0 && self.frame_size.1 > 0 {
+            format!(
+                "{}x{} (scale {}%, fps {}, quality {}, codec {:?})",
+                self.frame_size.0,
+                self.frame_size.1,
+                self.profile.scale_percent,
+                self.profile.max_fps,
+                self.profile.quality,
+                self.profile.codec
+            )
+        } else {
+            format!(
+                "scale {}%, fps {}, quality {}, codec {:?}",
+                self.profile.scale_percent,
+                self.profile.max_fps,
+                self.profile.quality,
+                self.profile.codec
+            )
+        };
+        BugReportDraft {
+            title: self.bug_title.clone(),
+            category: cat.to_string(),
+            description: self.bug_description.clone(),
+            include_system_info: self.bug_include_sysinfo,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            language: self.profile.language.short_label().to_string(),
+            connection_state: conn_state,
+            transport_mode: transport.to_string(),
+            display_info,
+            last_error: last_err,
+        }
+    }
+
+    fn render_bug_report_panel(&mut self, ctx: &egui::Context, is_mobile_ui: bool) {
+        let lang = self.profile.language;
+        let mut open = self.show_bug_report_panel;
+        let max_w = if is_mobile_ui {
+            (ctx.screen_rect().width() - 28.0).clamp(260.0, 440.0)
+        } else {
+            490.0
+        };
+        let mut submit_github = false;
+        let mut copy_report = false;
+
+        let categories = [
+            lang.tr("Koneksi / Tunnel", "Connection / Tunnel", "连接 / 隧道"),
+            lang.tr("Layar / FPS / Resolusi", "Display / FPS / Resolution", "画面 / 帧率 / 分辨率"),
+            lang.tr("Keyboard / Touch / Mouse", "Keyboard / Touch / Mouse", "键盘 / 触控 / 鼠标"),
+            lang.tr("Clipboard / Transfer File", "Clipboard / File Transfer", "剪贴板 / 文件传输"),
+            lang.tr("Auto-Start / UI / Lainnya", "Auto-Start / UI / Other", "开机自启 / 界面 / 其他"),
+        ];
+
+        egui::Window::new(lang.tr(
+            "Laporkan Bug ke GitHub",
+            "Report Bug to GitHub",
+            "向 GitHub 报告问题",
+        ))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(max_w)
+        .max_width(max_w)
+        .show(ctx, |ui| {
+            ui.label(
+                egui::RichText::new(lang.tr(
+                    "Laporan akan langsung membuka halaman GitHub Issues dengan detail otomatis terisi (tanpa password atau token).",
+                    "Submits directly to GitHub Issues with pre-filled details (never includes passwords or tokens).",
+                    "将直接打开已自动填充详情的 GitHub Issues 页面（绝不包含密码或令牌）。",
+                ))
+                .small()
+                .color(egui::Color32::from_gray(175)),
+            );
+            ui.add_space(8.0);
+
+            ui.label(
+                egui::RichText::new(lang.tr("Kategori Bug", "Bug Category", "问题分类")).strong(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                for (idx, label) in categories.iter().enumerate() {
+                    ui.selectable_value(&mut self.bug_category, idx, *label);
+                }
+            });
+            ui.add_space(6.0);
+
+            ui.label(
+                egui::RichText::new(lang.tr("Judul Singkat", "Short Title", "简短标题")).strong(),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.bug_title)
+                    .hint_text(lang.tr(
+                        "Contoh: Layar freeze saat ganti orientasi",
+                        "e.g. Screen freezes after rotating tablet",
+                        "例如：旋转屏幕后画面卡住",
+                    ))
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(6.0);
+
+            ui.label(
+                egui::RichText::new(lang.tr(
+                    "Deskripsi & Langkah Reproduksi",
+                    "Description & Steps to Reproduce",
+                    "问题描述与复现步骤",
+                ))
+                .strong(),
+            );
+            ui.add(
+                egui::TextEdit::multiline(&mut self.bug_description)
+                    .hint_text(lang.tr(
+                        "Jelaskan apa yang terjadi dan bagaimana cara memicu bug ini...",
+                        "Explain what happened and how to reproduce the issue...",
+                        "请描述发生了什么问题以及如何复现...",
+                    ))
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(6.0);
+
+            ui.checkbox(
+                &mut self.bug_include_sysinfo,
+                lang.tr(
+                    "Sertakan info sistem otomatis (versi, OS, resolusi, error terakhir)",
+                    "Attach automatic system diagnostics (version, OS, resolution, last error)",
+                    "附带自动系统诊断信息（版本、系统、分辨率、最近错误）",
+                ),
+            );
+
+            if let Some(msg) = &self.bug_feedback_msg {
+                ui.add_space(4.0);
+                ui.colored_label(egui::Color32::from_rgb(100, 220, 145), msg);
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(
+                        egui::RichText::new(lang.tr(
+                            "Kirim ke GitHub Issues",
+                            "Send to GitHub Issues",
+                            "发送到 GitHub Issues",
+                        ))
+                        .strong(),
+                    )
+                    .clicked()
+                {
+                    submit_github = true;
+                }
+                if ui
+                    .button(lang.tr("Salin Laporan", "Copy Report", "复制报告"))
+                    .clicked()
+                {
+                    copy_report = true;
+                }
+            });
+        });
+
+        self.show_bug_report_panel = open;
+
+        if submit_github {
+            let draft = self.build_bug_report_draft();
+            let issue_url = build_github_issue_url(&draft);
+            self.open_url(ctx, &issue_url);
+            self.bug_feedback_msg = Some(
+                lang.tr(
+                    "Halaman GitHub Issues dibuka! Klik 'Submit new issue' di browser.",
+                    "GitHub Issues opened! Click 'Submit new issue' in your browser.",
+                    "已打开 GitHub Issues 页面！请在浏览器中点击“Submit new issue”。",
+                )
+                .to_string(),
+            );
+        } else if copy_report {
+            let draft = self.build_bug_report_draft();
+            let md = format_bug_report_markdown(&draft);
+            ctx.copy_text(md.clone());
+            let _ = clipboard::set_local_text(&md);
+            self.bug_feedback_msg = Some(
+                lang.tr(
+                    "Laporan bug disalin ke clipboard.",
+                    "Bug report copied to clipboard.",
+                    "问题报告已复制到剪贴板。",
+                )
+                .to_string(),
+            );
+        }
+    }
+
+    fn trigger_update_check(&self, ctx: &egui::Context) {
+        if let Ok(mut st) = self.update_state.lock() {
+            if matches!(*st, UpdateCheckState::Checking) {
+                return;
+            }
+            *st = UpdateCheckState::Checking;
+        }
+        let slot = self.update_state.clone();
+        let repaint_ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let next = match check_github_update().await {
+                Ok(info) => UpdateCheckState::Ready(info),
+                Err(err) => UpdateCheckState::Error(format!("{err:#}")),
+            };
+            if let Ok(mut st) = slot.lock() {
+                *st = next;
+            }
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn available_update(&self) -> Option<UpdateInfo> {
+        let guard = self.update_state.lock().ok()?;
+        match &*guard {
+            UpdateCheckState::Ready(info) if info.has_update => Some(info.clone()),
+            _ => None,
+        }
+    }
+
+    fn render_about_panel(&mut self, ctx: &egui::Context, is_mobile_ui: bool) {
+        let lang = self.profile.language;
+        let mut open = self.show_about_panel;
+        let max_w = if is_mobile_ui {
+            (ctx.screen_rect().width() - 24.0).clamp(260.0, 460.0)
+        } else {
+            460.0
+        };
+        let title = lang.tr(
+            "Tentang Developer & Auto-Update",
+            "About Developer & Auto-Update",
+            "关于开发者与自动更新",
+        );
+
+        let mut trigger_recheck = false;
+        egui::Window::new(title)
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(max_w)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(max_w);
+                ui.heading(
+                    egui::RichText::new(format!(
+                        "CFRD v{}",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .strong(),
+                );
+                ui.label(
+                    egui::RichText::new(lang.tr(
+                        "Cloudflare Tunnel & Tailscale Remote Desktop (Rust)",
+                        "Cloudflare Tunnel & Tailscale Remote Desktop (Rust)",
+                        "Cloudflare 隧道与 Tailscale 远程桌面 (Rust)",
+                    ))
+                    .color(egui::Color32::GRAY),
+                );
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(lang.tr("Developer:", "Developer:", "开发者:"))
+                            .strong(),
+                    );
+                    ui.label(format!("{DEVELOPER_NAME} ({DEVELOPER_HANDLE})"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(lang.tr("Lisensi:", "License:", "许可证:"))
+                            .strong(),
+                    );
+                    ui.label("MIT License (Open Source)");
+                });
+                ui.add_space(8.0);
+
+                let mut url_to_open: Option<String> = None;
+                let mut open_bug_reporter = false;
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("GitHub").clicked() {
+                        url_to_open = Some(GITHUB_URL.to_string());
+                    }
+                    if ui.button("Releases").clicked() {
+                        url_to_open = Some(RELEASES_URL.to_string());
+                    }
+                    if ui.button("Ko-fi").clicked() {
+                        url_to_open = Some(KOFI_URL.to_string());
+                    }
+                    if ui.button("PayPal").clicked() {
+                        url_to_open = Some(PAYPAL_URL.to_string());
+                    }
+                    if ui
+                        .button(lang.tr("Laporkan Bug", "Report Bug", "报告问题"))
+                        .clicked()
+                    {
+                        open_bug_reporter = true;
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(lang.tr(
+                        "Status Auto-Update (GitHub Releases)",
+                        "Auto-Update Status (GitHub Releases)",
+                        "自动更新状态（GitHub Releases）",
+                    ))
+                    .strong(),
+                );
+
+                let snap = self
+                    .update_state
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or(UpdateCheckState::Idle);
+                match snap {
+                    UpdateCheckState::Idle => {
+                        ui.label(lang.tr("Belum diperiksa.", "Not checked yet.", "尚未检查。"));
+                    }
+                    UpdateCheckState::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(lang.tr(
+                                "Memeriksa versi terbaru di GitHub...",
+                                "Checking latest version on GitHub...",
+                                "正在检查 GitHub 最新版本...",
+                            ));
+                        });
+                    }
+                    UpdateCheckState::Ready(info) => {
+                        if info.has_update {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(80, 220, 140),
+                                format!(
+                                    "{} {} ({} v{})",
+                                    lang.tr(
+                                        "Update tersedia:",
+                                        "Update available:",
+                                        "发现新版本:",
+                                    ),
+                                    info.latest_tag,
+                                    lang.tr("saat ini", "current", "当前"),
+                                    info.current_version
+                                ),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .button(
+                                        egui::RichText::new(lang.tr(
+                                            "Unduh Update",
+                                            "Download Update",
+                                            "下载更新",
+                                        ))
+                                        .strong(),
+                                    )
+                                    .clicked()
+                                {
+                                    url_to_open = Some(info.download_url.clone());
+                                }
+                                if ui
+                                    .button(lang.tr(
+                                        "Catatan Rilis",
+                                        "Release Notes",
+                                        "发布说明",
+                                    ))
+                                    .clicked()
+                                {
+                                    url_to_open = Some(info.release_url.clone());
+                                }
+                            });
+                        } else {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(100, 210, 140),
+                                format!(
+                                    "{} (v{})",
+                                    lang.tr(
+                                        "Aplikasi sudah versi terbaru!",
+                                        "You are on the latest version!",
+                                        "已是最新版本！",
+                                    ),
+                                    info.current_version
+                                ),
+                            );
+                        }
+                    }
+                    UpdateCheckState::Error(err) => {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(240, 175, 70),
+                            format!(
+                                "{}: {err}",
+                                lang.tr(
+                                    "Gagal memeriksa update",
+                                    "Update check failed",
+                                    "检查更新失败",
+                                )
+                            ),
+                        );
+                    }
+                }
+
+                ui.add_space(8.0);
+                if ui
+                    .button(lang.tr(
+                        "Cek Update Sekarang",
+                        "Check for Updates",
+                        "立即检查更新",
+                    ))
+                    .clicked()
+                {
+                    trigger_recheck = true;
+                }
+                if let Some(u) = url_to_open {
+                    self.open_url(ctx, &u);
+                }
+                if open_bug_reporter {
+                    self.show_bug_report_panel = true;
+                    self.bug_feedback_msg = None;
+                }
+            });
+
+        self.show_about_panel = open;
+        if trigger_recheck {
+            self.update_banner_dismissed = false;
+            self.trigger_update_check(ctx);
+        }
+    }
+
+    #[inline]
+    fn tr(&self, id: &'static str, en: &'static str, zh: &'static str) -> &'static str {
+        self.profile.language.tr(id, en, zh)
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, enable: bool) {
+        self.fullscreen = enable;
+        #[cfg(not(target_os = "android"))]
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enable));
+        #[cfg(target_os = "android")]
+        let _ = ctx;
+        if let Some(cb) = &self.hooks.set_fullscreen {
+            cb(enable);
+        }
+    }
+
+    fn toggle_hud_hidden(&mut self, ctx: &egui::Context) {
+        self.hud_hidden = !self.hud_hidden;
+        if self.hud_hidden {
+            self.show_quick_type = false;
+            let msg = self.tr(
+                "Toolbar disembunyikan. Tekan Ctrl+Shift+H (Desktop) atau geser ke bawah dari tepi atas / ketuk panah atas (Android) untuk memunculkan lagi.",
+                "Toolbar hidden. Press Ctrl+Shift+H (Desktop) or swipe down from the top edge / tap top handle (Android) to show it again.",
+                "工具栏已隐藏。按 Ctrl+Shift+H（桌面）或从屏幕顶部下滑 / 点击顶部拉手（Android）即可重新显示。",
+            );
+            self.hud_toast = Some((msg.to_string(), Instant::now()));
+        } else {
+            self.hud_toast = None;
+        }
+        ctx.request_repaint();
+    }
+
+    fn maybe_sync_viewport_resolution(&mut self, vp_rect: egui::Rect, ppp: f32) {
+        let Some(tx) = &self.cmd_tx else {
+            return;
+        };
+        if !self.profile.auto_resolution {
+            if self.last_sent_viewport.is_some() {
+                self.last_sent_viewport = None;
+                self.pending_viewport = None;
+                let _ = tx.send(NetworkCommand::SetViewport {
+                    width: 0,
+                    height: 0,
+                });
+            }
+            return;
+        }
+
+        let w_px = (((vp_rect.width() * ppp).round() as u32).clamp(320, 7680)) & !1;
+        let h_px = (((vp_rect.height() * ppp).round() as u32).clamp(320, 4320)) & !1;
+        let current = (w_px, h_px);
+
+        let significantly_changed = match self.last_sent_viewport {
+            None => true,
+            Some((lw, lh)) => lw.abs_diff(w_px) >= 16 || lh.abs_diff(h_px) >= 16,
+        };
+        if !significantly_changed {
+            self.pending_viewport = None;
+            return;
+        }
+
+        let now = Instant::now();
+        match self.pending_viewport {
+            Some((pend, since)) if pend == current => {
+                if since.elapsed() >= Duration::from_millis(280) {
+                    self.last_sent_viewport = Some(current);
+                    self.pending_viewport = None;
+                    let _ = tx.send(NetworkCommand::SetViewport {
+                        width: w_px,
+                        height: h_px,
+                    });
+                }
+            }
+            _ => {
+                self.pending_viewport = Some((current, now));
+            }
+        }
+    }
+
+    fn render_bottom_right_dpad(&mut self, ctx: &egui::Context) -> Option<egui::Rect> {
+        let lang = self.profile.language;
+        let area_resp = egui::Area::new(egui::Id::new("cfrd_dpad_overlay"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -14.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgba_unmultiplied(18, 24, 36, 195))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgba_unmultiplied(90, 145, 215, 110),
+                    ))
+                    .rounding(egui::Rounding::same(16.0))
+                    .inner_margin(egui::Margin::same(6.0))
+                    .show(ui, |ui| {
+                        let btn_size = egui::vec2(36.0, 36.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+
+                        let draw_dir_btn = |ui: &mut egui::Ui, dir: i8, tooltip: &str| -> bool {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(btn_size, egui::Sense::click());
+                            let fill = if resp.is_pointer_button_down_on() {
+                                egui::Color32::from_rgba_unmultiplied(56, 189, 248, 220)
+                            } else if resp.hovered() {
+                                egui::Color32::from_rgba_unmultiplied(45, 62, 92, 220)
+                            } else {
+                                egui::Color32::from_rgba_unmultiplied(30, 41, 59, 200)
+                            };
+                            let painter = ui.painter();
+                            painter.rect_filled(rect, egui::Rounding::same(9.0), fill);
+                            painter.rect_stroke(
+                                rect,
+                                egui::Rounding::same(9.0),
+                                egui::Stroke::new(
+                                    1.0_f32,
+                                    egui::Color32::from_rgba_unmultiplied(148, 163, 184, 70),
+                                ),
+                            );
+
+                            let c = rect.center();
+                            let r = 7.5_f32;
+                            let fg = egui::Color32::from_rgb(241, 245, 249);
+                            match dir {
+                                0 => {
+                                    // Up triangle logo
+                                    painter.add(egui::Shape::convex_polygon(
+                                        vec![
+                                            egui::pos2(c.x, c.y - r),
+                                            egui::pos2(c.x + r, c.y + r * 0.75),
+                                            egui::pos2(c.x - r, c.y + r * 0.75),
+                                        ],
+                                        fg,
+                                        egui::Stroke::NONE,
+                                    ));
+                                }
+                                1 => {
+                                    // Down triangle logo
+                                    painter.add(egui::Shape::convex_polygon(
+                                        vec![
+                                            egui::pos2(c.x, c.y + r),
+                                            egui::pos2(c.x - r, c.y - r * 0.75),
+                                            egui::pos2(c.x + r, c.y - r * 0.75),
+                                        ],
+                                        fg,
+                                        egui::Stroke::NONE,
+                                    ));
+                                }
+                                2 => {
+                                    // Left triangle logo
+                                    painter.add(egui::Shape::convex_polygon(
+                                        vec![
+                                            egui::pos2(c.x - r, c.y),
+                                            egui::pos2(c.x + r * 0.75, c.y - r),
+                                            egui::pos2(c.x + r * 0.75, c.y + r),
+                                        ],
+                                        fg,
+                                        egui::Stroke::NONE,
+                                    ));
+                                }
+                                3 => {
+                                    // Right triangle logo
+                                    painter.add(egui::Shape::convex_polygon(
+                                        vec![
+                                            egui::pos2(c.x + r, c.y),
+                                            egui::pos2(c.x - r * 0.75, c.y + r),
+                                            egui::pos2(c.x - r * 0.75, c.y - r),
+                                        ],
+                                        fg,
+                                        egui::Stroke::NONE,
+                                    ));
+                                }
+                                _ => {
+                                    // Center OK / Enter circle logo
+                                    painter.circle_filled(
+                                        c,
+                                        5.5,
+                                        egui::Color32::from_rgb(56, 189, 248),
+                                    );
+                                }
+                            }
+                            resp.on_hover_text(tooltip).clicked()
+                        };
+
+                        // Row 1: [ ] [▲] [ ]
+                        ui.horizontal(|ui| {
+                            ui.allocate_exact_size(btn_size, egui::Sense::hover());
+                            if draw_dir_btn(ui, 0, lang.tr("Atas (Arrow Up)", "Up (Arrow Up)", "上 (方向上)")) {
+                                self.send_key_with_sticky(KeyCode::ArrowUp);
+                            }
+                            ui.allocate_exact_size(btn_size, egui::Sense::hover());
+                        });
+                        // Row 2: [◀] [●] [▶]
+                        ui.horizontal(|ui| {
+                            if draw_dir_btn(ui, 2, lang.tr("Kiri (Arrow Left)", "Left (Arrow Left)", "左 (方向左)")) {
+                                self.send_key_with_sticky(KeyCode::ArrowLeft);
+                            }
+                            if draw_dir_btn(ui, 4, lang.tr("OK / Enter", "OK / Enter", "确认 / 回车")) {
+                                self.send_key_with_sticky(KeyCode::Enter);
+                            }
+                            if draw_dir_btn(ui, 3, lang.tr("Kanan (Arrow Right)", "Right (Arrow Right)", "右 (方向右)")) {
+                                self.send_key_with_sticky(KeyCode::ArrowRight);
+                            }
+                        });
+                        // Row 3: [ ] [▼] [ ]
+                        ui.horizontal(|ui| {
+                            ui.allocate_exact_size(btn_size, egui::Sense::hover());
+                            if draw_dir_btn(ui, 1, lang.tr("Bawah (Arrow Down)", "Down (Arrow Down)", "下 (方向下)")) {
+                                self.send_key_with_sticky(KeyCode::ArrowDown);
+                            }
+                            ui.allocate_exact_size(btn_size, egui::Sense::hover());
+                        });
+                    });
+            });
+        Some(area_resp.response.rect)
+    }
+
+    fn render_hidden_hud_controls(&mut self, ctx: &egui::Context) -> Option<egui::Rect> {
+        // Subtle top-center pull handle so the user can also 1-tap to unhide HUD
+        let resp = egui::Area::new(egui::Id::new("cfrd_hud_pull_handle"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 2.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (rect, btn) =
+                    ui.allocate_exact_size(egui::vec2(58.0, 16.0), egui::Sense::click());
+                let fill = if btn.hovered() {
+                    egui::Color32::from_rgba_unmultiplied(56, 189, 248, 190)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(30, 41, 59, 130)
+                };
+                ui.painter()
+                    .rect_filled(rect, egui::Rounding::same(8.0), fill);
+                let c = rect.center();
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(c.x, c.y + 3.5),
+                        egui::pos2(c.x - 5.5, c.y - 2.5),
+                        egui::pos2(c.x + 5.5, c.y - 2.5),
+                    ],
+                    egui::Color32::from_rgba_unmultiplied(241, 245, 249, 210),
+                    egui::Stroke::NONE,
+                ));
+                if btn
+                    .on_hover_text(self.tr(
+                        "Tampilkan Toolbar (Ctrl+Shift+H)",
+                        "Show Toolbar (Ctrl+Shift+H)",
+                        "显示工具栏 (Ctrl+Shift+H)",
+                    ))
+                    .clicked()
+                {
+                    self.hud_hidden = false;
+                    self.hud_toast = None;
+                }
+            });
+        let handle_rect = Some(resp.response.rect);
+
+        // Auto-fading notification toast for 5.5 seconds after hiding HUD
+        if let Some((msg, shown_at)) = self.hud_toast.clone() {
+            let elapsed = shown_at.elapsed().as_secs_f32();
+            if elapsed < 5.5 {
+                let alpha_f = if elapsed > 4.5 {
+                    (5.5 - elapsed).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let bg_a = (225.0 * alpha_f) as u8;
+                let fg_a = (245.0 * alpha_f) as u8;
+                egui::Area::new(egui::Id::new("cfrd_hud_toast"))
+                    .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 26.0))
+                    .order(egui::Order::Tooltip)
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        let max_w = (ctx.screen_rect().width() - 32.0).clamp(240.0, 560.0);
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgba_unmultiplied(15, 23, 42, bg_a))
+                            .stroke(egui::Stroke::new(
+                                1.2_f32,
+                                egui::Color32::from_rgba_unmultiplied(56, 189, 248, bg_a),
+                            ))
+                            .rounding(egui::Rounding::same(10.0))
+                            .inner_margin(egui::Margin::symmetric(14.0, 9.0))
+                            .show(ui, |ui| {
+                                ui.set_max_width(max_w);
+                                ui.label(
+                                    egui::RichText::new(msg)
+                                        .color(egui::Color32::from_rgba_unmultiplied(
+                                            241, 245, 249, fg_a,
+                                        ))
+                                        .size(13.0),
+                                );
+                            });
+                    });
+                ctx.request_repaint_after(Duration::from_millis(80));
+            } else {
+                self.hud_toast = None;
+            }
+        }
+        handle_rect
     }
 
     fn refresh_tailscale_peers(&mut self, ctx: &egui::Context) {
@@ -301,6 +1103,10 @@ impl CfrdApp {
         self.view_zoom = 1.0;
         self.view_pan = egui::Vec2::ZERO;
         self.show_quick_type = false;
+        self.hud_hidden = false;
+        self.hud_toast = None;
+        self.last_sent_viewport = None;
+        self.pending_viewport = None;
         self.next_reconnect_at = None;
         self.input_translator.reset();
 
@@ -343,6 +1149,10 @@ impl CfrdApp {
         self.view_zoom = 1.0;
         self.view_pan = egui::Vec2::ZERO;
         self.show_quick_type = false;
+        self.hud_hidden = false;
+        self.hud_toast = None;
+        self.last_sent_viewport = None;
+        self.pending_viewport = None;
         self.show_clipboard_panel = false;
         self.show_file_panel = false;
         self.input_translator.reset();
@@ -619,6 +1429,13 @@ impl CfrdApp {
     }
 
     fn apply_safe_area_panels(&self, ctx: &egui::Context) {
+        // When Android Fullscreen is active during a remote session, fill 100% edge-to-edge.
+        if cfg!(target_os = "android")
+            && self.fullscreen
+            && matches!(self.state, ConnectionState::Connected { .. })
+        {
+            return;
+        }
         let Some(get_insets) = &self.hooks.get_safe_insets else {
             return;
         };
@@ -895,7 +1712,7 @@ impl CfrdApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                let top_pad = if cfg!(target_os = "android") { 16.0 } else { 36.0 };
+                let top_pad = if cfg!(target_os = "android") { 14.0 } else { 32.0 };
                 ui.vertical_centered(|ui| {
                     ui.add_space(top_pad);
                     ui.heading(
@@ -910,10 +1727,101 @@ impl CfrdApp {
                         ))
                         .color(egui::Color32::GRAY),
                     );
-                    ui.add_space(18.0);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(((ui.available_width() - 310.0) * 0.5).max(0.0));
+                        ui.label(
+                            egui::RichText::new(self.tr("Bahasa:", "Language:", "语言:"))
+                                .small()
+                                .color(egui::Color32::GRAY),
+                        );
+                        for lang in Language::ALL {
+                            if ui
+                                .selectable_value(
+                                    &mut self.profile.language,
+                                    lang,
+                                    lang.short_label(),
+                                )
+                                .changed()
+                            {
+                                self.profile.save();
+                            }
+                        }
+                        ui.separator();
+                        if ui
+                            .button(self.tr("Tentang", "About", "关于"))
+                            .clicked()
+                        {
+                            self.show_about_panel = true;
+                        }
+                        if ui
+                            .button(self.tr("Laporkan Bug", "Report Bug", "报告问题"))
+                            .clicked()
+                        {
+                            self.show_bug_report_panel = true;
+                            self.bug_feedback_msg = None;
+                        }
+                    });
+                    ui.add_space(10.0);
                 });
 
                 let card_width = 520.0_f32.min((ui.available_width() - 24.0).max(260.0));
+
+                // Auto-Update notification banner on Login Screen when a newer GitHub Release exists
+                if !self.update_banner_dismissed {
+                    if let Some(upd) = self.available_update() {
+                        ui.vertical_centered(|ui| {
+                            egui::Frame::none()
+                                .fill(egui::Color32::from_rgb(20, 44, 64))
+                                .stroke(egui::Stroke::new(
+                                    1.2_f32,
+                                    egui::Color32::from_rgb(56, 189, 248),
+                                ))
+                                .rounding(egui::Rounding::same(8.0))
+                                .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(card_width);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} {} ({} v{})",
+                                                self.tr(
+                                                    "Update Tersedia:",
+                                                    "Update Available:",
+                                                    "发现新版本:",
+                                                ),
+                                                upd.latest_tag,
+                                                self.tr("saat ini", "current", "当前"),
+                                                upd.current_version
+                                            ))
+                                            .color(egui::Color32::from_rgb(125, 211, 252))
+                                            .strong(),
+                                        );
+                                        if ui
+                                            .button(self.tr(
+                                                "Unduh Update",
+                                                "Download",
+                                                "下载更新",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.open_url(ctx, &upd.download_url);
+                                        }
+                                        if ui
+                                            .button(self.tr("Detail", "Details", "详情"))
+                                            .clicked()
+                                        {
+                                            self.show_about_panel = true;
+                                        }
+                                        if ui.small_button("X").clicked() {
+                                            self.update_banner_dismissed = true;
+                                        }
+                                    });
+                                });
+                            ui.add_space(10.0);
+                        });
+                    }
+                }
                 ui.vertical_centered(|ui| {
                     egui::Frame::group(ui.style())
                         .inner_margin(egui::Margin::same(18.0))
@@ -1320,10 +2228,28 @@ impl CfrdApp {
                                 }
 
                                 ui.add_space(6.0);
+                                let lang = self.profile.language;
+                                if ui
+                                    .checkbox(
+                                        &mut self.profile.auto_resolution,
+                                        lang.tr(
+                                            "Sesuaikan resolusi otomatis mengikuti layar client",
+                                            "Auto-adapt stream resolution to match client screen",
+                                            "根据客户端屏幕尺寸自动调整分辨率",
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    self.profile.save();
+                                }
                                 if ui
                                     .checkbox(
                                         &mut self.profile.auto_reconnect,
-                                        "Auto-Reconnect otomatis saat koneksi terputus",
+                                        lang.tr(
+                                            "Auto-Reconnect otomatis saat koneksi terputus",
+                                            "Auto-Reconnect when connection drops",
+                                            "断开连接时自动重连",
+                                        ),
                                     )
                                     .changed()
                                 {
@@ -1333,7 +2259,11 @@ impl CfrdApp {
                                 if ui
                                     .checkbox(
                                         &mut self.profile.auto_clipboard_sync,
-                                        "Sinkronisasi Clipboard 2-arah otomatis",
+                                        lang.tr(
+                                            "Sinkronisasi Clipboard 2-arah otomatis",
+                                            "Automatic 2-way Clipboard Sync",
+                                            "自动双向剪贴板同步",
+                                        ),
                                     )
                                     .changed()
                                 {
@@ -1392,8 +2322,13 @@ impl CfrdApp {
                                             self.disconnect();
                                         }
                                     } else {
+                                        let connect_lbl = self.tr(
+                                            "  Hubungkan  ",
+                                            "  Connect  ",
+                                            "  连接  ",
+                                        );
                                         let btn = egui::Button::new(
-                                            egui::RichText::new("  Hubungkan  ").strong().size(15.0),
+                                            egui::RichText::new(connect_lbl).strong().size(15.0),
                                         )
                                         .min_size(egui::vec2(140.0, 36.0));
                                         if ui.add(btn).clicked() {
@@ -1419,6 +2354,15 @@ impl CfrdApp {
                 ui.add_space(if cfg!(target_os = "android") { 260.0 } else { 24.0 });
             });
         });
+
+        if self.show_about_panel {
+            let is_mobile = cfg!(target_os = "android") || ctx.screen_rect().width() < 760.0;
+            self.render_about_panel(ctx, is_mobile);
+        }
+        if self.show_bug_report_panel {
+            let is_mobile = cfg!(target_os = "android") || ctx.screen_rect().width() < 760.0;
+            self.render_bug_report_panel(ctx, is_mobile);
+        }
     }
 
     fn render_remote_session(
@@ -1498,18 +2442,29 @@ impl CfrdApp {
             });
         }
 
-        // Top HUD toolbar
+        // Desktop keyboard shortcut: Ctrl+Shift+H toggles hiding/showing the unified toolbar
+        if !self.remote_locked
+            && ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::H)
+            })
+        {
+            self.toggle_hud_hidden(ctx);
+        }
+
+        // Unified single-row horizontally scrollable HUD toolbar (combines top & bottom controls,
+        // can scroll/slide left-right, and can be hidden cleanly via button / Ctrl+Shift+H / swipe!)
         let mut settings_dirty = false;
         let mut trigger_disconnect = false;
+        let mut trigger_hide_hud = false;
+        let mut toggle_fullscreen_to: Option<bool> = None;
 
-        if is_mobile_ui {
-            // Fixed-height, non-wrapping top bar so live RTT/FPS/KB/s changes NEVER jitter the display!
+        if !self.hud_hidden {
             egui::TopBottomPanel::top("cfrd_toolbar")
-                .exact_height(36.0)
+                .exact_height(38.0)
                 .show(ctx, |ui| {
                     ui.centered_and_justified(|ui| {
                         egui::ScrollArea::horizontal()
-                            .id_salt("cfrd_mobile_top_scroll")
+                            .id_salt("cfrd_unified_toolbar_scroll")
                             .scroll_bar_visibility(
                                 egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
                             )
@@ -1526,10 +2481,23 @@ impl CfrdApp {
                                             .monospace()
                                             .small(),
                                     );
+                                    if ui
+                                        .button("▲")
+                                        .on_hover_text(self.tr(
+                                            "Sembunyikan Toolbar (Ctrl+Shift+H / geser dari atas)",
+                                            "Hide Toolbar (Ctrl+Shift+H / swipe from top)",
+                                            "隐藏工具栏 (Ctrl+Shift+H / 顶部下滑)",
+                                        ))
+                                        .clicked()
+                                    {
+                                        trigger_hide_hud = true;
+                                    }
+
                                     ui.separator();
 
+                                    // Zoom & Fullscreen (Desktop + Android!)
                                     if ui.button(" - ").clicked() {
-                                        self.adjust_zoom_step(1.0 / 1.35);
+                                        self.adjust_zoom_step(1.0 / 1.3);
                                     }
                                     if ui
                                         .button(
@@ -1539,507 +2507,55 @@ impl CfrdApp {
                                             ))
                                             .monospace(),
                                         )
+                                        .on_hover_text(self.tr("Reset zoom 100%", "Reset zoom 100%", "重置缩放 100%"))
                                         .clicked()
                                     {
                                         self.view_zoom = 1.0;
                                         self.view_pan = egui::Vec2::ZERO;
                                     }
                                     if ui.button(" + ").clicked() {
-                                        self.adjust_zoom_step(1.35);
+                                        self.adjust_zoom_step(1.3);
+                                    }
+
+                                    let fs_lbl = self.tr("Penuh", "Full", "全屏");
+                                    if ui
+                                        .selectable_label(self.fullscreen, fs_lbl)
+                                        .on_hover_text(self.tr(
+                                            "Mode Layar Penuh (Fullscreen)",
+                                            "Toggle Fullscreen",
+                                            "切换全屏模式",
+                                        ))
+                                        .clicked()
+                                    {
+                                        toggle_fullscreen_to = Some(!self.fullscreen);
                                     }
 
                                     ui.separator();
 
-                                    if ui
-                                        .selectable_label(self.show_quick_type, "Ketik")
-                                        .clicked()
-                                    {
-                                        self.show_quick_type = !self.show_quick_type;
-                                        if self.show_quick_type {
-                                            self.focus_quick_type_next = true;
-                                        }
-                                    }
-
-                                    if ui
-                                        .selectable_label(self.show_touch_bar, "Sentuh")
-                                        .clicked()
-                                    {
-                                        self.show_touch_bar = !self.show_touch_bar;
-                                        if !self.show_touch_bar {
-                                            self.touch_pointer_mode = TouchPointerMode::LeftClick;
-                                        }
-                                    }
-
-                                    ui.menu_button("Menu", |ui| {
-                                        let rtt_text = self
-                                            .rtt_ms
-                                            .map(|m| format!("{m} ms"))
-                                            .unwrap_or_else(|| "-- ms".into());
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{hostname} [{display_backend}]"
-                                            ))
-                                            .strong(),
-                                        );
-                                        ui.label(format!(
-                                            "RTT: {rtt_text} | {:.1} FPS | {:.0} KB/s | {}x{}",
-                                            self.current_fps,
-                                            self.current_kbps,
-                                            self.frame_size.0,
-                                            self.frame_size.1
-                                        ));
-                                        ui.separator();
-
-                                        ui.label(egui::RichText::new("Codec Video").strong());
-                                        for codec in [
-                                            VideoCodec::H264,
-                                            VideoCodec::DeltaTiles,
-                                            VideoCodec::Mjpeg,
-                                        ] {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.profile.codec,
-                                                    codec,
-                                                    codec.label(),
-                                                )
-                                                .changed()
-                                            {
-                                                settings_dirty = true;
-                                            }
-                                        }
-                                        ui.separator();
-
-                                        if ui.button("Mode Lancar (H.264 / Q50 / 75%)").clicked() {
-                                            self.profile.codec = VideoCodec::H264;
-                                            self.profile.quality = 50;
-                                            self.profile.max_fps = 60;
-                                            self.profile.scale_percent = 75;
-                                            settings_dirty = true;
-                                            ui.close_menu();
-                                        }
-                                        if ui.button("Mode Seimbang (H.264 / Q68 / 100%)").clicked()
-                                        {
-                                            self.profile.codec = VideoCodec::H264;
-                                            self.profile.quality = 68;
-                                            self.profile.max_fps = 60;
-                                            self.profile.scale_percent = 100;
-                                            settings_dirty = true;
-                                            ui.close_menu();
-                                        }
-                                        if ui.button("Mode Teks Tajam (Delta / Q80)").clicked() {
-                                            self.profile.codec = VideoCodec::DeltaTiles;
-                                            self.profile.quality = 80;
-                                            self.profile.max_fps = 60;
-                                            self.profile.scale_percent = 100;
-                                            settings_dirty = true;
-                                            ui.close_menu();
-                                        }
-                                        ui.separator();
-
-                                        if ui.button("Super / Ubuntu Menu").clicked() {
-                                            self.send_shortcut(&[KeyCode::SuperLeft]);
-                                            ui.close_menu();
-                                        }
-                                        if ui.button("Alt + Tab").clicked() {
-                                            self.send_shortcut(&[KeyCode::AltLeft, KeyCode::Tab]);
-                                            ui.close_menu();
-                                        }
-                                        if ui.button("Ctrl + Alt + T (Terminal)").clicked() {
-                                            self.send_shortcut(&[
-                                                KeyCode::ControlLeft,
-                                                KeyCode::AltLeft,
-                                                KeyCode::T,
-                                            ]);
-                                            ui.close_menu();
-                                        }
-                                        ui.separator();
-                                        if ui.button("Clipboard (Copy-Paste 2-Arah)").clicked() {
-                                            self.show_clipboard_panel = true;
-                                            if let Some(tx) = &self.cmd_tx {
-                                                let _ = tx.send(NetworkCommand::ClipboardGet);
-                                            }
-                                            ui.close_menu();
-                                        }
-                                        if ui.button("Transfer File (Upload / Unduh)").clicked() {
-                                            self.show_file_panel = true;
-                                            self.refresh_local_dir();
-                                            let dir = self.remote_dir.clone();
-                                            self.request_remote_dir(&dir);
-                                            ui.close_menu();
-                                        }
-                                        ui.separator();
-                                        if ui.button("Kunci Layar Ubuntu (Lock)").clicked() {
-                                            if let Some(tx) = &self.cmd_tx {
-                                                let _ = tx.send(NetworkCommand::LockSession);
-                                            }
-                                            ui.close_menu();
-                                        }
-                                        if ui.button("Buka Kunci Ubuntu (Unlock)...").clicked() {
-                                            self.remote_locked = true;
-                                            if self.lock_message.is_empty() {
-                                                self.lock_message = "Masukkan password login Ubuntu Anda untuk membuka kunci sesi.".into();
-                                            }
-                                            ui.close_menu();
-                                        }
-                                    });
-
-                                    if ui
-                                        .button(
-                                            egui::RichText::new("Putus")
-                                                .color(egui::Color32::from_rgb(245, 100, 100)),
-                                        )
-                                        .clicked()
-                                    {
-                                        trigger_disconnect = true;
-                                    }
-                                    ui.add_space(6.0);
-                                });
-                            });
-                    });
-                });
-        } else {
-            egui::TopBottomPanel::top("cfrd_toolbar").show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("● {hostname}"))
-                            .color(egui::Color32::from_rgb(76, 217, 100))
-                            .strong(),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("[{display_backend}]"))
-                            .small()
-                            .color(egui::Color32::GRAY),
-                    );
-                    ui.separator();
-
-                    let rtt_text = self
-                        .rtt_ms
-                        .map(|m| format!("{m} ms"))
-                        .unwrap_or_else(|| "-- ms".into());
-                    ui.label(format!(
-                        "RTT: {rtt_text} | {:.1} FPS | {:.0} KB/s | {}x{}",
-                        self.current_fps, self.current_kbps, self.frame_size.0, self.frame_size.1
-                    ));
-
-                    ui.separator();
-
-                    egui::ComboBox::from_id_salt("codec_select")
-                        .width(96.0)
-                        .selected_text(self.profile.codec.label())
-                        .show_ui(ui, |ui| {
-                            for codec in
-                                [VideoCodec::H264, VideoCodec::DeltaTiles, VideoCodec::Mjpeg]
-                            {
-                                if ui
-                                    .selectable_value(&mut self.profile.codec, codec, codec.label())
-                                    .changed()
-                                {
-                                    settings_dirty = true;
-                                }
-                            }
-                        });
-
-                    ui.menu_button("Mode", |ui| {
-                        if ui.button("Lancar (H.264 / Q50 / 60 FPS / 75%)").clicked() {
-                            self.profile.codec = VideoCodec::H264;
-                            self.profile.quality = 50;
-                            self.profile.max_fps = 60;
-                            self.profile.scale_percent = 75;
-                            settings_dirty = true;
-                            ui.close_menu();
-                        }
-                        if ui.button("Seimbang (H.264 / Q68 / 60 FPS / 100%)").clicked() {
-                            self.profile.codec = VideoCodec::H264;
-                            self.profile.quality = 68;
-                            self.profile.max_fps = 60;
-                            self.profile.scale_percent = 100;
-                            settings_dirty = true;
-                            ui.close_menu();
-                        }
-                        if ui
-                            .button("Teks Tajam (Delta Tiles / Q80 / 60 FPS / 100%)")
-                            .clicked()
-                        {
-                            self.profile.codec = VideoCodec::DeltaTiles;
-                            self.profile.quality = 80;
-                            self.profile.max_fps = 60;
-                            self.profile.scale_percent = 100;
-                            settings_dirty = true;
-                            ui.close_menu();
-                        }
-                    });
-
-                    ui.label("Q:");
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut self.profile.quality)
-                                .range(25..=95)
-                                .speed(1.0),
-                        )
-                        .changed()
-                    {
-                        settings_dirty = true;
-                    }
-
-                    ui.label("FPS:");
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut self.profile.max_fps)
-                                .range(5..=60)
-                                .speed(1.0),
-                        )
-                        .changed()
-                    {
-                        settings_dirty = true;
-                    }
-
-                    egui::ComboBox::from_id_salt("scale_select")
-                        .width(62.0)
-                        .selected_text(format!("{}%", self.profile.scale_percent))
-                        .show_ui(ui, |ui| {
-                            for pct in [50u8, 75, 100] {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.profile.scale_percent,
-                                        pct,
-                                        format!("{pct}%"),
-                                    )
-                                    .changed()
-                                {
-                                    settings_dirty = true;
-                                }
-                            }
-                        });
-
-                    ui.separator();
-
-                    ui.menu_button("Shortcut OS", |ui| {
-                        if ui.button("Super / Ubuntu Menu").clicked() {
-                            self.send_shortcut(&[KeyCode::SuperLeft]);
-                            ui.close_menu();
-                        }
-                        if ui.button("Alt + Tab").clicked() {
-                            self.send_shortcut(&[KeyCode::AltLeft, KeyCode::Tab]);
-                            ui.close_menu();
-                        }
-                        if ui.button("Ctrl + Alt + T (Terminal)").clicked() {
-                            self.send_shortcut(&[
-                                KeyCode::ControlLeft,
-                                KeyCode::AltLeft,
-                                KeyCode::T,
-                            ]);
-                            ui.close_menu();
-                        }
-                        if ui.button("Ctrl + Alt + Del").clicked() {
-                            self.send_shortcut(&[
-                                KeyCode::ControlLeft,
-                                KeyCode::AltLeft,
-                                KeyCode::Delete,
-                            ]);
-                            ui.close_menu();
-                        }
-                        if ui.button("Print Screen").clicked() {
-                            self.send_shortcut(&[KeyCode::PrintScreen]);
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("Kunci Layar Ubuntu (Lock)").clicked() {
-                            if let Some(tx) = &self.cmd_tx {
-                                let _ = tx.send(NetworkCommand::LockSession);
-                            }
-                            ui.close_menu();
-                        }
-                        if ui.button("Buka Kunci Ubuntu (Unlock)...").clicked() {
-                            self.remote_locked = true;
-                            if self.lock_message.is_empty() {
-                                self.lock_message =
-                                    "Masukkan password login Ubuntu Anda untuk membuka kunci sesi."
-                                        .into();
-                            }
-                            ui.close_menu();
-                        }
-                    });
-
-                    if ui.small_button("-").clicked() {
-                        self.adjust_zoom_step(1.0 / 1.25);
-                    }
-                    if ui
-                        .small_button(format!("{:.0}%", self.view_zoom * 100.0))
-                        .on_hover_text("Reset zoom ke 100%")
-                        .clicked()
-                    {
-                        self.view_zoom = 1.0;
-                        self.view_pan = egui::Vec2::ZERO;
-                    }
-                    if ui.small_button("+").clicked() {
-                        self.adjust_zoom_step(1.25);
-                    }
-
-                    if ui
-                        .selectable_label(self.show_clipboard_panel, "Clipboard")
-                        .on_hover_text("Sinkronisasi Copy-Paste 2-arah antara client & Ubuntu")
-                        .clicked()
-                    {
-                        self.show_clipboard_panel = !self.show_clipboard_panel;
-                        if self.show_clipboard_panel {
-                            if let Some(tx) = &self.cmd_tx {
-                                let _ = tx.send(NetworkCommand::ClipboardGet);
-                            }
-                        }
-                    }
-
-                    if ui
-                        .selectable_label(self.show_file_panel, "File")
-                        .on_hover_text("Transfer File 2-arah (Upload / Download) lewat tunnel")
-                        .clicked()
-                    {
-                        self.show_file_panel = !self.show_file_panel;
-                        if self.show_file_panel {
-                            self.refresh_local_dir();
-                            let dir = self.remote_dir.clone();
-                            self.request_remote_dir(&dir);
-                        }
-                    }
-
-                    if ui
-                        .selectable_label(self.show_touch_bar, "Sentuh")
-                        .on_hover_text("Tampilkan panel kontrol sentuh & tombol cepat")
-                        .clicked()
-                    {
-                        self.show_touch_bar = !self.show_touch_bar;
-                        if !self.show_touch_bar {
-                            self.touch_pointer_mode = TouchPointerMode::LeftClick;
-                        }
-                    }
-
-                    if ui
-                        .selectable_label(self.profile.fit_to_window, "Fit")
-                        .on_hover_text("Sesuaikan gambar dengan ukuran jendela")
-                        .clicked()
-                    {
-                        self.profile.fit_to_window = !self.profile.fit_to_window;
-                        self.view_zoom = 1.0;
-                        self.view_pan = egui::Vec2::ZERO;
-                        self.profile.save();
-                    }
-
-                    #[cfg(not(target_os = "android"))]
-                    if ui
-                        .selectable_label(self.fullscreen, "Fullscreen")
-                        .clicked()
-                    {
-                        self.fullscreen = !self.fullscreen;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(
-                                egui::RichText::new("Putuskan")
-                                    .color(egui::Color32::from_rgb(245, 100, 100)),
-                            )
-                            .clicked()
-                        {
-                            trigger_disconnect = true;
-                        }
-                    });
-                });
-            });
-        }
-
-        if settings_dirty {
-            self.profile.save();
-            self.send_settings();
-        }
-        if trigger_disconnect {
-            self.disconnect();
-            return;
-        }
-
-        // Top-anchored Quick-Type bar (placed near TOP so Android soft keyboard NEVER covers it!)
-        if self.show_quick_type && !self.remote_locked {
-            egui::TopBottomPanel::top("cfrd_quick_type_bar")
-                .exact_height(36.0)
-                .show(ctx, |ui| {
-                    ui.centered_and_justified(|ui| {
-                        ui.horizontal(|ui| {
-                            let input_w = (ui.available_width() - 185.0).max(110.0);
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.quick_type_text)
-                                    .desired_width(input_w)
-                                    .hint_text("Ketik teks lalu tekan Kirim / Enter..."),
-                            );
-                            if self.focus_quick_type_next {
-                                self.focus_quick_type_next = false;
-                                resp.request_focus();
-                            }
-                            self.frame_text_edit_focused |= resp.has_focus();
-
-                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                self.send_quick_text(true);
-                            }
-                            if ui.button("Kirim").clicked() {
-                                self.send_quick_text(false);
-                            }
-                            if ui.button("Enter").clicked() {
-                                if !self.quick_type_text.is_empty() {
-                                    self.send_quick_text(true);
-                                } else {
-                                    self.send_key_with_sticky(KeyCode::Enter);
-                                }
-                            }
-                            if ui.button("Bksp").clicked() {
-                                self.send_key_with_sticky(KeyCode::Backspace);
-                            }
-                            if ui.button("X").clicked() {
-                                self.show_quick_type = false;
-                            }
-                        });
-                    });
-                });
-        }
-
-        // Fixed-height single-row bottom Touch & Shortcut bar (NEVER wraps, ZERO jitter!)
-        if self.show_touch_bar && !self.remote_locked {
-            egui::TopBottomPanel::bottom("cfrd_touch_bar")
-                .exact_height(36.0)
-                .show(ctx, |ui| {
-                    ui.centered_and_justified(|ui| {
-                        egui::ScrollArea::horizontal()
-                            .id_salt("cfrd_touch_keys_scroll")
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                            )
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(6.0);
+                                    // Pointer & Touch modes (merged from bottom touch bar!)
+                                    let lang = self.profile.language;
                                     ui.selectable_value(
                                         &mut self.touch_pointer_mode,
                                         TouchPointerMode::LeftClick,
-                                        "Sentuh",
-                                    )
-                                    .on_hover_text(
-                                        "Tap=Klik Kiri, Tahan=Klik Kanan, 2 Jari=Zoom & Geser",
+                                        lang.tr("Sentuh", "Touch", "触控"),
                                     );
                                     ui.selectable_value(
                                         &mut self.touch_pointer_mode,
                                         TouchPointerMode::Pan,
-                                        "Geser",
-                                    )
-                                    .on_hover_text("1 jari geser layar zoom, tap tetap klik kiri");
+                                        lang.tr("Geser", "Pan", "拖动"),
+                                    );
                                     ui.selectable_value(
                                         &mut self.touch_pointer_mode,
                                         TouchPointerMode::Scroll,
-                                        "Scroll",
+                                        lang.tr("Scroll", "Scroll", "滚动"),
                                     );
                                     ui.selectable_value(
                                         &mut self.touch_pointer_mode,
                                         TouchPointerMode::RightClick,
-                                        "K.Kanan",
+                                        lang.tr("K.Kanan", "R-Click", "右键"),
                                     );
                                     if ui
-                                        .button("2xKlik")
-                                        .on_hover_text("Kirim double-click di posisi kursor saat ini")
+                                        .button(self.tr("2xKlik", "2xClick", "双击"))
                                         .clicked()
                                     {
                                         if let Some(tx) = &self.cmd_tx {
@@ -2048,10 +2564,43 @@ impl CfrdApp {
                                     }
 
                                     ui.separator();
+
+                                    // Keyboard, D-Pad & Sticky Modifiers
+                                    if ui
+                                        .selectable_label(
+                                            self.show_quick_type,
+                                            self.tr("Ketik", "Type", "输入"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.show_quick_type = !self.show_quick_type;
+                                        if self.show_quick_type {
+                                            self.focus_quick_type_next = true;
+                                        }
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            self.profile.show_dpad,
+                                            self.tr("Panah", "D-Pad", "方向键"),
+                                        )
+                                        .on_hover_text(self.tr(
+                                            "Tampilkan / sembunyikan kontrol panah di kanan bawah",
+                                            "Show / hide bottom-right directional pad",
+                                            "显示/隐藏右下角方向键面板",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.profile.show_dpad = !self.profile.show_dpad;
+                                        self.profile.save();
+                                    }
+
                                     ui.toggle_value(&mut self.sticky_ctrl, "Ctrl");
                                     ui.toggle_value(&mut self.sticky_shift, "Shift");
                                     ui.toggle_value(&mut self.sticky_alt, "Alt");
+
                                     ui.separator();
+
+                                    // Quick keys & OS combos
                                     if ui.button("Esc").clicked() {
                                         self.send_key_with_sticky(KeyCode::Escape);
                                     }
@@ -2085,22 +2634,388 @@ impl CfrdApp {
                                     if ui.button("Super").clicked() {
                                         self.send_shortcut(&[KeyCode::SuperLeft]);
                                     }
+
                                     ui.separator();
-                                    if ui.button("←").clicked() {
-                                        self.send_key_with_sticky(KeyCode::ArrowLeft);
+
+                                    // Clipboard & File Transfer
+                                    if ui
+                                        .selectable_label(
+                                            self.show_clipboard_panel,
+                                            self.tr("Clipboard", "Clipboard", "剪贴板"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.show_clipboard_panel = !self.show_clipboard_panel;
+                                        if self.show_clipboard_panel {
+                                            if let Some(tx) = &self.cmd_tx {
+                                                let _ = tx.send(NetworkCommand::ClipboardGet);
+                                            }
+                                        }
                                     }
-                                    if ui.button("↑").clicked() {
-                                        self.send_key_with_sticky(KeyCode::ArrowUp);
+                                    if ui
+                                        .selectable_label(
+                                            self.show_file_panel,
+                                            self.tr("File", "Files", "文件"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.show_file_panel = !self.show_file_panel;
+                                        if self.show_file_panel {
+                                            self.refresh_local_dir();
+                                            let dir = self.remote_dir.clone();
+                                            self.request_remote_dir(&dir);
+                                        }
                                     }
-                                    if ui.button("↓").clicked() {
-                                        self.send_key_with_sticky(KeyCode::ArrowDown);
+
+                                    // Settings / Codec / Language / OS Menu
+                                    ui.menu_button(self.tr("Menu", "Menu", "菜单"), |ui| {
+                                        let rtt_text = self
+                                            .rtt_ms
+                                            .map(|m| format!("{m} ms"))
+                                            .unwrap_or_else(|| "-- ms".into());
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{hostname} [{display_backend}]"
+                                            ))
+                                            .strong(),
+                                        );
+                                        ui.label(format!(
+                                            "RTT: {rtt_text} | {:.1} FPS | {:.0} KB/s | {}x{}",
+                                            self.current_fps,
+                                            self.current_kbps,
+                                            self.frame_size.0,
+                                            self.frame_size.1
+                                        ));
+                                        ui.separator();
+
+                                        ui.horizontal(|ui| {
+                                            ui.label(self.tr("Bahasa:", "Language:", "语言:"));
+                                            for lang in Language::ALL {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut self.profile.language,
+                                                        lang,
+                                                        lang.short_label(),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    self.profile.save();
+                                                }
+                                            }
+                                        });
+                                        ui.separator();
+
+                                        let menu_lang = self.profile.language;
+                                        if ui
+                                            .checkbox(
+                                                &mut self.profile.auto_resolution,
+                                                menu_lang.tr(
+                                                    "Resolusi Otomatis (Ikuti Layar)",
+                                                    "Auto Resolution (Match Screen)",
+                                                    "自动分辨率（匹配屏幕）",
+                                                ),
+                                            )
+                                            .changed()
+                                        {
+                                            self.profile.save();
+                                        }
+                                        if ui
+                                            .checkbox(
+                                                &mut self.profile.fit_to_window,
+                                                menu_lang.tr(
+                                                    "Sesuaikan Layar (Fit)",
+                                                    "Fit to Window",
+                                                    "适应窗口",
+                                                ),
+                                            )
+                                            .changed()
+                                        {
+                                            self.view_zoom = 1.0;
+                                            self.view_pan = egui::Vec2::ZERO;
+                                            self.profile.save();
+                                        }
+                                        ui.separator();
+
+                                        ui.label(
+                                            egui::RichText::new(self.tr(
+                                                "Codec Video",
+                                                "Video Codec",
+                                                "视频编解码器",
+                                            ))
+                                            .strong(),
+                                        );
+                                        for codec in [
+                                            VideoCodec::H264,
+                                            VideoCodec::DeltaTiles,
+                                            VideoCodec::Mjpeg,
+                                        ] {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.profile.codec,
+                                                    codec,
+                                                    codec.label(),
+                                                )
+                                                .changed()
+                                            {
+                                                settings_dirty = true;
+                                            }
+                                        }
+                                        ui.horizontal(|ui| {
+                                            ui.label("Q:");
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut self.profile.quality)
+                                                        .range(25..=95)
+                                                        .speed(1.0),
+                                                )
+                                                .changed()
+                                            {
+                                                settings_dirty = true;
+                                            }
+                                            ui.label("FPS:");
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut self.profile.max_fps)
+                                                        .range(5..=60)
+                                                        .speed(1.0),
+                                                )
+                                                .changed()
+                                            {
+                                                settings_dirty = true;
+                                            }
+                                        });
+                                        ui.separator();
+
+                                        if ui
+                                            .button(self.tr(
+                                                "Mode Lancar (H.264 / Q50 / 75%)",
+                                                "Smooth Mode (H.264 / Q50 / 75%)",
+                                                "流畅模式 (H.264 / Q50 / 75%)",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.profile.codec = VideoCodec::H264;
+                                            self.profile.quality = 50;
+                                            self.profile.max_fps = 60;
+                                            self.profile.scale_percent = 75;
+                                            settings_dirty = true;
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .button(self.tr(
+                                                "Mode Seimbang (H.264 / Q68 / 100%)",
+                                                "Balanced Mode (H.264 / Q68 / 100%)",
+                                                "均衡模式 (H.264 / Q68 / 100%)",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.profile.codec = VideoCodec::H264;
+                                            self.profile.quality = 68;
+                                            self.profile.max_fps = 60;
+                                            self.profile.scale_percent = 100;
+                                            settings_dirty = true;
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .button(self.tr(
+                                                "Mode Teks Tajam (Delta / Q80)",
+                                                "Sharp Text Mode (Delta / Q80)",
+                                                "清晰文本模式 (Delta / Q80)",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.profile.codec = VideoCodec::DeltaTiles;
+                                            self.profile.quality = 80;
+                                            self.profile.max_fps = 60;
+                                            self.profile.scale_percent = 100;
+                                            settings_dirty = true;
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+
+                                        if ui.button("Ctrl + Alt + T (Terminal)").clicked() {
+                                            self.send_shortcut(&[
+                                                KeyCode::ControlLeft,
+                                                KeyCode::AltLeft,
+                                                KeyCode::T,
+                                            ]);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Ctrl + Alt + Del").clicked() {
+                                            self.send_shortcut(&[
+                                                KeyCode::ControlLeft,
+                                                KeyCode::AltLeft,
+                                                KeyCode::Delete,
+                                            ]);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Print Screen").clicked() {
+                                            self.send_shortcut(&[KeyCode::PrintScreen]);
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .button(self.tr(
+                                                "Kunci Layar (Lock)",
+                                                "Lock Remote Screen",
+                                                "锁定远程屏幕",
+                                            ))
+                                            .clicked()
+                                        {
+                                            if let Some(tx) = &self.cmd_tx {
+                                                let _ = tx.send(NetworkCommand::LockSession);
+                                            }
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .button(self.tr(
+                                                "Buka Kunci Ubuntu (Unlock)...",
+                                                "Unlock Ubuntu Session...",
+                                                "解锁 Ubuntu 会话...",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.remote_locked = true;
+                                            if self.lock_message.is_empty() {
+                                                self.lock_message = self
+                                                    .tr(
+                                                        "Masukkan password login Ubuntu Anda untuk membuka kunci sesi.",
+                                                        "Enter your Ubuntu login password to unlock the session.",
+                                                        "请输入您的 Ubuntu 登录密码以解锁会话。",
+                                                    )
+                                                    .into();
+                                            }
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .button(self.tr(
+                                                "Tentang Developer & Update...",
+                                                "About Developer & Updates...",
+                                                "关于开发者与更新...",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.show_about_panel = true;
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .button(self.tr(
+                                                "Laporkan Bug ke GitHub...",
+                                                "Report Bug to GitHub...",
+                                                "向 GitHub 报告问题...",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.show_bug_report_panel = true;
+                                            self.bug_feedback_msg = None;
+                                            ui.close_menu();
+                                        }
+                                    });
+
+                                    if let Some(upd) = self.available_update() {
+                                        if ui
+                                            .button(
+                                                egui::RichText::new(format!(
+                                                    "↑ {}",
+                                                    upd.latest_tag
+                                                ))
+                                                .color(egui::Color32::from_rgb(80, 225, 145))
+                                                .strong(),
+                                            )
+                                            .on_hover_text(self.tr(
+                                                "Versi baru tersedia di GitHub! Klik untuk mengunduh.",
+                                                "New version available on GitHub! Click to download.",
+                                                "GitHub 有新版本可用！点击下载。",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.show_about_panel = true;
+                                        }
                                     }
-                                    if ui.button("→").clicked() {
-                                        self.send_key_with_sticky(KeyCode::ArrowRight);
+
+                                    if ui
+                                        .button(
+                                            egui::RichText::new(self.tr(
+                                                "Putus",
+                                                "Disconnect",
+                                                "断开",
+                                            ))
+                                            .color(egui::Color32::from_rgb(245, 100, 100)),
+                                        )
+                                        .clicked()
+                                    {
+                                        trigger_disconnect = true;
                                     }
                                     ui.add_space(6.0);
                                 });
                             });
+                    });
+                });
+        }
+
+        if let Some(enable_fs) = toggle_fullscreen_to {
+            self.set_fullscreen(ctx, enable_fs);
+        }
+        if trigger_hide_hud {
+            self.toggle_hud_hidden(ctx);
+        }
+        if settings_dirty {
+            self.profile.save();
+            self.send_settings();
+        }
+        if trigger_disconnect {
+            if self.fullscreen {
+                self.set_fullscreen(ctx, false);
+            }
+            self.disconnect();
+            return;
+        }
+
+        // Top-anchored Quick-Type bar (placed near TOP so Android soft keyboard NEVER covers it!)
+        if self.show_quick_type && !self.hud_hidden && !self.remote_locked {
+            egui::TopBottomPanel::top("cfrd_quick_type_bar")
+                .exact_height(36.0)
+                .show(ctx, |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.horizontal(|ui| {
+                            let input_w = (ui.available_width() - 185.0).max(110.0);
+                            let qt_hint = self.tr(
+                                "Ketik teks lalu tekan Kirim / Enter...",
+                                "Type text then press Send / Enter...",
+                                "输入文字后按发送或回车...",
+                            );
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.quick_type_text)
+                                    .desired_width(input_w)
+                                    .hint_text(qt_hint),
+                            );
+                            if self.focus_quick_type_next {
+                                self.focus_quick_type_next = false;
+                                resp.request_focus();
+                            }
+                            self.frame_text_edit_focused |= resp.has_focus();
+
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                self.send_quick_text(true);
+                            }
+                            if ui.button(self.tr("Kirim", "Send", "发送")).clicked() {
+                                self.send_quick_text(false);
+                            }
+                            if ui.button("Enter").clicked() {
+                                if !self.quick_type_text.is_empty() {
+                                    self.send_quick_text(true);
+                                } else {
+                                    self.send_key_with_sticky(KeyCode::Enter);
+                                }
+                            }
+                            if ui.button("Bksp").clicked() {
+                                self.send_key_with_sticky(KeyCode::Backspace);
+                            }
+                            if ui.button("X").clicked() {
+                                self.show_quick_type = false;
+                            }
+                        });
                     });
                 });
         }
@@ -2362,9 +3277,43 @@ impl CfrdApp {
         if self.show_file_panel && !self.remote_locked {
             self.render_file_panel(ctx, is_mobile_ui);
         }
+        if self.show_about_panel {
+            self.render_about_panel(ctx, is_mobile_ui);
+        }
+        if self.show_bug_report_panel {
+            self.render_bug_report_panel(ctx, is_mobile_ui);
+        }
+
+        // Render bottom-right floating D-Pad (Up/Down/Left/Right + Enter) & hidden-HUD pull handle + toast
+        let mut blocked_overlay_rect: Option<egui::Rect> = None;
+        if !self.remote_locked
+            && !self.show_clipboard_panel
+            && !self.show_file_panel
+            && !self.show_about_panel
+            && !self.show_bug_report_panel
+        {
+            if self.hud_hidden {
+                blocked_overlay_rect = self.render_hidden_hud_controls(ctx);
+            } else if self.profile.show_dpad {
+                blocked_overlay_rect = self.render_bottom_right_dpad(ctx);
+            }
+        }
+
+        // Dynamic client viewport resolution adaptation (syncs whenever window/orientation changes)
+        if !self.remote_locked {
+            if let Some(vp_rect) = viewport_rect_opt {
+                self.maybe_sync_viewport_resolution(vp_rect, ctx.pixels_per_point());
+                if self.pending_viewport.is_some() {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+            }
+        }
 
         // Forward mouse, touchscreen, pinch-zoom, pan & keyboard input (paused while overlay panel is open)
-        let modal_open = self.show_clipboard_panel || self.show_file_panel;
+        let modal_open = self.show_clipboard_panel
+            || self.show_file_panel
+            || self.show_about_panel
+            || self.show_bug_report_panel;
         if !self.remote_locked && !modal_open {
             if let (Some(vp_rect), Some(img_rect)) = (viewport_rect_opt, rendered_rect) {
                 let allow_keyboard = focused
@@ -2373,11 +3322,7 @@ impl CfrdApp {
                         let f = m.focused();
                         f == Some(canvas_id) || f.is_none()
                     });
-                let pointer_mode = if self.show_touch_bar {
-                    self.touch_pointer_mode
-                } else {
-                    TouchPointerMode::LeftClick
-                };
+                let pointer_mode = self.touch_pointer_mode;
                 let is_zoomed = self.view_zoom > 1.02;
                 let sticky_mods = egui::Modifiers {
                     alt: self.sticky_alt,
@@ -2395,11 +3340,16 @@ impl CfrdApp {
                     pointer_mode,
                     is_zoomed,
                     sticky_mods,
+                    blocked_overlay_rect,
                 );
                 if gesture.consumed_sticky_modifiers {
                     self.sticky_ctrl = false;
                     self.sticky_shift = false;
                     self.sticky_alt = false;
+                }
+
+                if gesture.toggle_hud {
+                    self.toggle_hud_hidden(ctx);
                 }
 
                 if let Some(tex_size) = tex_size_opt {

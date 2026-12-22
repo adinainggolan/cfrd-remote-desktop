@@ -233,6 +233,7 @@ async fn handle_tcp_connection(
 
 enum EncodeJob {
     UpdateSettings(StreamSettings),
+    SetViewport(u32, u32),
     Encode {
         raw: Arc<RawI420Frame>,
         wire_frame_id: u64,
@@ -360,6 +361,9 @@ async fn handle_ws_session(
                     match job {
                         EncodeJob::UpdateSettings(s) => {
                             encoder.update_settings(s);
+                        }
+                        EncodeJob::SetViewport(w, h) => {
+                            encoder.set_client_viewport(w, h);
                         }
                         EncodeJob::Encode {
                             raw,
@@ -542,6 +546,11 @@ async fn handle_ws_session(
                                 }
                             }
                             Ok(ClientMessage::RequestKeyFrame) => {
+                                force_keyframe = true;
+                            }
+                            Ok(ClientMessage::SetClientViewport { width, height }) => {
+                                info!("Client '{client_name}' adapted viewport resolution cap: {width}x{height}");
+                                let _ = enc_job_tx.send(EncodeJob::SetViewport(width, height));
                                 force_keyframe = true;
                             }
                             Ok(ClientMessage::LockSession) => {
