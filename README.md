@@ -2,6 +2,8 @@
 
 # CFRD — Cloudflare Remote Desktop (Rust)
 
+**Language:** **English** | [Bahasa Indonesia](README.id.md)
+
 [![Release](https://img.shields.io/github/v/release/adinainggolan/cfrd-remote-desktop?style=for-the-badge&color=22C55E)](https://github.com/adinainggolan/cfrd-remote-desktop/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3B82F6?style=for-the-badge)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-F38020?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
