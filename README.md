@@ -1,5 +1,7 @@
 # CFRD — Cloudflare Remote Desktop (Rust)
 
+[![Support via PayPal](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/prp1402)
+
 Aplikasi Remote Desktop **Multi-Platform** (Server & Client) berbasis **Rust** yang memanfaatkan **Cloudflare Tunnel** (`cloudflared`) sebagai jalur komunikasi terenkripsi (`wss://`) tanpa perlu port forwarding, IP publik, atau VPN.
 
 ### Server (`cfrd-server` — Perangkat yang Di-Remote)
@@ -139,3 +141,13 @@ chmod +x ./cfrd-server-macos-universal
 - [`android/`](android): Manifest & resource untuk APK **CFRD Client** (`com.cfrd.remote`).
 - [`android-server/`](android-server): Manifest, Accessibility config, dan sumber Java untuk APK **CFRD Server** (`com.cfrd.server`).
 - [`macos/`](macos): `Info.plist` & ikon 512×512 untuk paket `CFRD Remote.app` & `.dmg`.
+
+---
+
+## ☕ Support / Donasi
+
+Jika **CFRD** membantu pekerjaan atau proyek Anda, Anda bisa mendukung pengembangan selanjutnya lewat PayPal:
+
+[![Buy Me a Coffee via PayPal](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/prp1402)
+
+https://paypal.me/prp1402
