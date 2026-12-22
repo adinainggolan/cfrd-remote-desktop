@@ -1,0 +1,29 @@
+[package]
+name = "cfrd-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cfrd-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+cfrd-protocol = { path = "../cfrd-protocol" }
+clap = { version = "4.5", features = ["derive", "env"] }
+dirs = "5.0"
+futures-util = "0.3"
+hostname = "0.4"
+jpeg-encoder = "0.6"
+openh264 = "0.6"
+tokio = { version = "1.40", features = ["full"] }
+tokio-tungstenite = "0.24"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.9", default-features = false, features = ["tokio"] }
+libc = "0.2"
+x11rb = { version = "0.13", features = ["xtest"] }
+zbus = { version = "4.4", default-features = false, features = ["tokio"] }

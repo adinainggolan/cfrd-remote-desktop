@@ -1,0 +1,1404 @@
+use std::collections::{BTreeMap, HashSet};
+use std::time::{Duration, Instant};
+
+use cfrd_protocol::{InputEvent, KeyCode, MouseButton};
+use eframe::egui;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TouchPointerMode {
+    /// Direct touchscreen: tap = left click, double-tap = double click,
+    /// long-press (0.45s) = right click, 1-finger drag = drag in Ubuntu,
+    /// 2 fingers = pinch-to-zoom & pan.
+    #[default]
+    LeftClick,
+    /// 1-finger pan when zoomed in (or scroll at 100%), quick tap = left click,
+    /// 2 fingers = pinch-to-zoom & pan.
+    Pan,
+    /// Tap = right click, 2 fingers = pinch-to-zoom & pan.
+    RightClick,
+    /// 1-finger drag = mouse scroll wheel, quick tap = left click,
+    /// 2 fingers = pinch-to-zoom & pan.
+    Scroll,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ViewportGesture {
+    pub zoom_delta: f32,
+    pub zoom_pivot: Option<egui::Pos2>,
+    pub pan_delta: egui::Vec2,
+    /// Set when a long-press right-click fires so UI can show brief visual feedback.
+    pub right_click_indicator: Option<egui::Pos2>,
+    /// True while a single finger is resting and waiting to see if it becomes a long press.
+    pub pending_long_press: bool,
+}
+
+impl Default for ViewportGesture {
+    fn default() -> Self {
+        Self {
+            zoom_delta: 1.0,
+            zoom_pivot: None,
+            pan_delta: egui::Vec2::ZERO,
+            right_click_indicator: None,
+            pending_long_press: false,
+        }
+    }
+}
+
+struct SingleTouchState {
+    id: egui::TouchId,
+    start_pos: egui::Pos2,
+    last_pos: egui::Pos2,
+    started_at: Instant,
+    dragging: bool,
+    right_clicked: bool,
+}
+
+#[derive(Default)]
+pub struct InputTranslator {
+    ctrl_down: bool,
+    shift_down: bool,
+    alt_down: bool,
+    pressed_keys: HashSet<KeyCode>,
+    last_mouse_pos: Option<(f32, f32)>,
+    last_mouse_send: Option<Instant>,
+    scroll_accum_x: f32,
+    scroll_accum_y: f32,
+
+    // Desktop pointer emulation when touch bar modes are toggled with a mouse
+    mouse_scroll_active: bool,
+    mouse_scroll_last: Option<egui::Pos2>,
+    mouse_right_pressed: bool,
+
+    // Native multi-touch gesture engine (Android / touchscreens)
+    active_touches: BTreeMap<egui::TouchId, egui::Pos2>,
+    single_touch: Option<SingleTouchState>,
+    multitouch_active: bool,
+    prev_pinch: Option<(egui::Pos2, f32)>,
+    last_touch_activity: Option<Instant>,
+    /// Tracks recent tap `(screen_pos, remote_norm_pos, button, time)` so double/triple taps
+    /// snap to the exact same Ubuntu pixel and pass GTK/GNOME's strict 5px double-click limit.
+    last_tap: Option<(egui::Pos2, (f32, f32), MouseButton, Instant)>,
+}
+
+const TOUCH_DRAG_THRESHOLD_PX: f32 = 14.0;
+const TOUCH_LONG_PRESS_MS: u64 = 450;
+const TOUCH_DOUBLE_TAP_MS: u64 = 450;
+const TOUCH_DOUBLE_TAP_RADIUS_PX: f32 = 28.0;
+
+impl InputTranslator {
+    pub fn reset(&mut self) {
+        self.ctrl_down = false;
+        self.shift_down = false;
+        self.alt_down = false;
+        self.pressed_keys.clear();
+        self.last_mouse_pos = None;
+        self.scroll_accum_x = 0.0;
+        self.scroll_accum_y = 0.0;
+        self.mouse_scroll_active = false;
+        self.mouse_scroll_last = None;
+        self.mouse_right_pressed = false;
+        self.active_touches.clear();
+        self.single_touch = None;
+        self.multitouch_active = false;
+        self.prev_pinch = None;
+        self.last_tap = None;
+    }
+
+    fn norm_pos(pos: egui::Pos2, image_rect: egui::Rect) -> (f32, f32) {
+        let nx = ((pos.x - image_rect.left()) / image_rect.width().max(1.0)).clamp(0.0, 1.0);
+        let ny = ((pos.y - image_rect.top()) / image_rect.height().max(1.0)).clamp(0.0, 1.0);
+        (nx, ny)
+    }
+
+    fn sync_modifiers(&mut self, mods: egui::Modifiers, out: &mut Vec<InputEvent>) {
+        let ctrl = mods.ctrl || mods.command;
+        if ctrl != self.ctrl_down {
+            self.ctrl_down = ctrl;
+            out.push(InputEvent::Key {
+                code: KeyCode::ControlLeft,
+                pressed: ctrl,
+            });
+        }
+        if mods.shift != self.shift_down {
+            self.shift_down = mods.shift;
+            out.push(InputEvent::Key {
+                code: KeyCode::ShiftLeft,
+                pressed: mods.shift,
+            });
+        }
+        if mods.alt != self.alt_down {
+            self.alt_down = mods.alt;
+            out.push(InputEvent::Key {
+                code: KeyCode::AltLeft,
+                pressed: mods.alt,
+            });
+        }
+    }
+
+    fn press_key(&mut self, code: KeyCode, out: &mut Vec<InputEvent>) {
+        self.pressed_keys.insert(code);
+        out.push(InputEvent::Key {
+            code,
+            pressed: true,
+        });
+    }
+
+    fn release_key(&mut self, code: KeyCode, out: &mut Vec<InputEvent>) {
+        self.pressed_keys.remove(&code);
+        out.push(InputEvent::Key {
+            code,
+            pressed: false,
+        });
+    }
+
+    fn push_scroll_pixels(&mut self, dx: f32, dy: f32, out: &mut Vec<InputEvent>) {
+        self.scroll_accum_x += dx / 22.0;
+        self.scroll_accum_y += dy / 22.0;
+        let step_x = self.scroll_accum_x.trunc();
+        let step_y = self.scroll_accum_y.trunc();
+        if step_x != 0.0 || step_y != 0.0 {
+            self.scroll_accum_x -= step_x;
+            self.scroll_accum_y -= step_y;
+            out.push(InputEvent::MouseScroll {
+                delta_x: step_x,
+                delta_y: step_y,
+            });
+        }
+    }
+
+    /// Backwards-compatible desktop entry point used by existing tests.
+    #[allow(dead_code)]
+    pub fn collect_events(
+        &mut self,
+        ctx: &egui::Context,
+        canvas_id: egui::Id,
+        image_rect: egui::Rect,
+        allow_keyboard: bool,
+    ) -> Vec<InputEvent> {
+        let (events, _) = self.collect_events_with_gestures(
+            ctx,
+            canvas_id,
+            image_rect,
+            image_rect,
+            allow_keyboard,
+            TouchPointerMode::LeftClick,
+            false,
+        );
+        events
+    }
+
+    /// Collect all mouse, touch, pinch-zoom/pan, and keyboard input events targeting the remote viewport.
+    ///
+    /// - `viewport_rect`: visible clipped area of the CentralPanel (so touches outside it hit toolbars only).
+    /// - `image_rect`: zoomed & panned screen rectangle of the Ubuntu desktop texture.
+    pub fn collect_events_with_gestures(
+        &mut self,
+        ctx: &egui::Context,
+        canvas_id: egui::Id,
+        viewport_rect: egui::Rect,
+        image_rect: egui::Rect,
+        allow_keyboard: bool,
+        pointer_mode: TouchPointerMode,
+        is_zoomed: bool,
+    ) -> (Vec<InputEvent>, ViewportGesture) {
+        let mut out = Vec::new();
+        let mut gesture = ViewportGesture::default();
+        let mut clicked_canvas = false;
+
+        ctx.input(|input| {
+            let frame_mods = input.modifiers;
+            let had_key_event = input
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { .. }));
+            let has_touch_events = input
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Touch { .. }));
+
+            if has_touch_events {
+                self.last_touch_activity = Some(Instant::now());
+            }
+            // Ignore egui-winit's duplicate synthetic PointerMoved/PointerButton while touch is driving input
+            let suppress_synthetic_mouse = has_touch_events
+                || !self.active_touches.is_empty()
+                || self
+                    .last_touch_activity
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(200));
+
+            for ev in &input.events {
+                match ev {
+                    egui::Event::Touch {
+                        id, phase, pos, ..
+                    } => {
+                        self.handle_touch_event(
+                            *id,
+                            *phase,
+                            *pos,
+                            viewport_rect,
+                            image_rect,
+                            pointer_mode,
+                            is_zoomed,
+                            &mut out,
+                            &mut gesture,
+                        );
+                    }
+
+                    // Trackpad pinch-zoom (macOS / Linux Wayland / Windows Precision Touchpad)
+                    egui::Event::Zoom(factor) => {
+                        if let Some(pos) = input.pointer.hover_pos() {
+                            if viewport_rect.contains(pos) {
+                                gesture.zoom_delta *= *factor;
+                                gesture.zoom_pivot = Some(pos);
+                            }
+                        }
+                    }
+
+                    egui::Event::PointerMoved(pos) if !suppress_synthetic_mouse => {
+                        if self.mouse_scroll_active {
+                            if let Some(prev) = self.mouse_scroll_last {
+                                let delta = *pos - prev;
+                                self.mouse_scroll_last = Some(*pos);
+                                if pointer_mode == TouchPointerMode::Pan && is_zoomed {
+                                    gesture.pan_delta += delta;
+                                } else {
+                                    self.push_scroll_pixels(delta.x, delta.y, &mut out);
+                                }
+                            }
+                            continue;
+                        }
+                        if viewport_rect.contains(*pos) && image_rect.contains(*pos) {
+                            let (nx, ny) = Self::norm_pos(*pos, image_rect);
+                            let should_send = match (self.last_mouse_pos, self.last_mouse_send) {
+                                (Some((lx, ly)), Some(t)) => {
+                                    ((nx - lx).abs() > 0.0004 || (ny - ly).abs() > 0.0004)
+                                        && t.elapsed() >= Duration::from_millis(6)
+                                }
+                                _ => true,
+                            };
+                            if should_send {
+                                self.last_mouse_pos = Some((nx, ny));
+                                self.last_mouse_send = Some(Instant::now());
+                                out.push(InputEvent::MouseMove { x: nx, y: ny });
+                            }
+                        }
+                    }
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        ..
+                    } if !suppress_synthetic_mouse => {
+                        let in_canvas = viewport_rect.contains(*pos) && image_rect.contains(*pos);
+                        if *button == egui::PointerButton::Primary {
+                            if *pressed
+                                && matches!(
+                                    pointer_mode,
+                                    TouchPointerMode::Scroll | TouchPointerMode::Pan
+                                )
+                                && in_canvas
+                            {
+                                clicked_canvas = true;
+                                self.mouse_scroll_active = true;
+                                self.mouse_scroll_last = Some(*pos);
+                                continue;
+                            }
+                            if !*pressed && self.mouse_scroll_active {
+                                self.mouse_scroll_active = false;
+                                self.mouse_scroll_last = None;
+                                continue;
+                            }
+                            if *pressed && pointer_mode == TouchPointerMode::RightClick && in_canvas
+                            {
+                                clicked_canvas = true;
+                                self.mouse_right_pressed = true;
+                                let (nx, ny) = Self::norm_pos(*pos, image_rect);
+                                self.last_mouse_pos = Some((nx, ny));
+                                out.push(InputEvent::MouseMove { x: nx, y: ny });
+                                out.push(InputEvent::MouseButton {
+                                    button: MouseButton::Right,
+                                    pressed: true,
+                                });
+                                continue;
+                            }
+                            if !*pressed && self.mouse_right_pressed {
+                                self.mouse_right_pressed = false;
+                                out.push(InputEvent::MouseButton {
+                                    button: MouseButton::Right,
+                                    pressed: false,
+                                });
+                                continue;
+                            }
+                        }
+
+                        if in_canvas || !*pressed {
+                            if in_canvas {
+                                if *pressed {
+                                    clicked_canvas = true;
+                                }
+                                let (nx, ny) = Self::norm_pos(*pos, image_rect);
+                                self.last_mouse_pos = Some((nx, ny));
+                                out.push(InputEvent::MouseMove { x: nx, y: ny });
+                            }
+                            out.push(InputEvent::MouseButton {
+                                button: map_mouse_button(*button),
+                                pressed: *pressed,
+                            });
+                        }
+                    }
+                    egui::Event::MouseWheel { delta, unit, .. } => {
+                        if let Some(pos) = input.pointer.hover_pos() {
+                            if viewport_rect.contains(pos) && image_rect.contains(pos) {
+                                let (dx, dy) = match unit {
+                                    egui::MouseWheelUnit::Line => (delta.x, delta.y),
+                                    egui::MouseWheelUnit::Point => (delta.x / 32.0, delta.y / 32.0),
+                                    egui::MouseWheelUnit::Page => (delta.x * 3.0, delta.y * 3.0),
+                                };
+                                self.scroll_accum_x += dx;
+                                self.scroll_accum_y += dy;
+                                let step_x = self.scroll_accum_x.trunc();
+                                let step_y = self.scroll_accum_y.trunc();
+                                if step_x != 0.0 || step_y != 0.0 {
+                                    self.scroll_accum_x -= step_x;
+                                    self.scroll_accum_y -= step_y;
+                                    out.push(InputEvent::MouseScroll {
+                                        delta_x: step_x,
+                                        delta_y: step_y,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    // `egui-winit` intercepts Ctrl+C / Ctrl+Shift+C / Ctrl+Insert and emits Event::Copy
+                    egui::Event::Copy if allow_keyboard => {
+                        self.sync_modifiers(frame_mods, &mut out);
+                        if !self.ctrl_down {
+                            self.ctrl_down = true;
+                            out.push(InputEvent::Key {
+                                code: KeyCode::ControlLeft,
+                                pressed: true,
+                            });
+                        }
+                        self.press_key(KeyCode::C, &mut out);
+                    }
+                    // `egui-winit` intercepts Ctrl+X / Shift+Delete and emits Event::Cut
+                    egui::Event::Cut if allow_keyboard => {
+                        self.sync_modifiers(frame_mods, &mut out);
+                        if self.ctrl_down {
+                            self.press_key(KeyCode::X, &mut out);
+                        } else if self.shift_down {
+                            self.press_key(KeyCode::Delete, &mut out);
+                        } else {
+                            self.ctrl_down = true;
+                            out.push(InputEvent::Key {
+                                code: KeyCode::ControlLeft,
+                                pressed: true,
+                            });
+                            self.press_key(KeyCode::X, &mut out);
+                        }
+                    }
+                    // `egui-winit` intercepts Ctrl+V / Ctrl+Shift+V / Shift+Insert and emits Event::Paste
+                    egui::Event::Paste(_) if allow_keyboard => {
+                        self.sync_modifiers(frame_mods, &mut out);
+                        if self.ctrl_down {
+                            self.press_key(KeyCode::V, &mut out);
+                        } else if self.shift_down {
+                            self.press_key(KeyCode::Insert, &mut out);
+                        } else {
+                            self.ctrl_down = true;
+                            out.push(InputEvent::Key {
+                                code: KeyCode::ControlLeft,
+                                pressed: true,
+                            });
+                            self.press_key(KeyCode::V, &mut out);
+                        }
+                    }
+                    egui::Event::Key {
+                        key,
+                        physical_key,
+                        pressed,
+                        modifiers,
+                        ..
+                    } if allow_keyboard => {
+                        self.sync_modifiers(*modifiers, &mut out);
+                        let effective_key = physical_key.unwrap_or(*key);
+                        if let Some(code) = map_egui_key(effective_key) {
+                            if *pressed {
+                                self.press_key(code, &mut out);
+                            } else {
+                                let was_swallowed_shortcut = !self.pressed_keys.contains(&code)
+                                    && matches!(
+                                        (self.ctrl_down, self.shift_down, code),
+                                        (
+                                            true,
+                                            _,
+                                            KeyCode::V | KeyCode::C | KeyCode::X | KeyCode::Insert
+                                        ) | (false, true, KeyCode::Insert | KeyCode::Delete)
+                                    );
+                                if was_swallowed_shortcut {
+                                    self.press_key(code, &mut out);
+                                }
+                                self.release_key(code, &mut out);
+                            }
+                        }
+                    }
+                    // Android soft keyboards (IME) often emit Event::Text without physical Event::Key.
+                    egui::Event::Text(text)
+                        if allow_keyboard && cfg!(target_os = "android") && !had_key_event =>
+                    {
+                        out.extend(Self::text_to_input_events(text));
+                    }
+                    _ => {}
+                }
+            }
+
+            // Long-press right-click detection when 1 finger is held still in LeftClick mode
+            if pointer_mode == TouchPointerMode::LeftClick && !self.multitouch_active {
+                if let Some(st) = &mut self.single_touch {
+                    if !st.dragging && !st.right_clicked {
+                        if st.started_at.elapsed() >= Duration::from_millis(TOUCH_LONG_PRESS_MS) {
+                            st.right_clicked = true;
+                            let (nx, ny) = Self::norm_pos(st.last_pos, image_rect);
+                            self.last_mouse_pos = Some((nx, ny));
+                            out.push(InputEvent::MouseMove { x: nx, y: ny });
+                            out.push(InputEvent::MouseButton {
+                                button: MouseButton::Right,
+                                pressed: true,
+                            });
+                            out.push(InputEvent::MouseButton {
+                                button: MouseButton::Right,
+                                pressed: false,
+                            });
+                            gesture.right_click_indicator = Some(st.last_pos);
+                        } else {
+                            gesture.pending_long_press = true;
+                        }
+                    }
+                }
+            }
+
+            if allow_keyboard {
+                self.sync_modifiers(frame_mods, &mut out);
+            }
+        });
+
+        // Lock keyboard focus onto canvas ONLY on desktop (never on Android, where focusing canvas
+        // would make egui report wants_keyboard_input() == true and fight the soft keyboard).
+        if clicked_canvas && !cfg!(target_os = "android") {
+            ctx.memory_mut(|m| m.request_focus(canvas_id));
+        }
+
+        (out, gesture)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_touch_event(
+        &mut self,
+        id: egui::TouchId,
+        phase: egui::TouchPhase,
+        pos: egui::Pos2,
+        viewport_rect: egui::Rect,
+        image_rect: egui::Rect,
+        pointer_mode: TouchPointerMode,
+        is_zoomed: bool,
+        out: &mut Vec<InputEvent>,
+        gesture: &mut ViewportGesture,
+    ) {
+        match phase {
+            egui::TouchPhase::Start => {
+                // Only capture touches that originate inside the remote desktop viewport
+                if !viewport_rect.contains(pos) {
+                    return;
+                }
+                self.active_touches.insert(id, pos);
+
+                if self.active_touches.len() == 1 && !self.multitouch_active {
+                    self.single_touch = Some(SingleTouchState {
+                        id,
+                        start_pos: pos,
+                        last_pos: pos,
+                        started_at: Instant::now(),
+                        dragging: false,
+                        right_clicked: false,
+                    });
+                } else if self.active_touches.len() >= 2 {
+                    // Transition cleanly to 2-finger pinch-zoom + pan!
+                    if let Some(st) = self.single_touch.take() {
+                        if st.dragging && pointer_mode == TouchPointerMode::LeftClick {
+                            out.push(InputEvent::MouseButton {
+                                button: MouseButton::Left,
+                                pressed: false,
+                            });
+                        }
+                    }
+                    self.multitouch_active = true;
+                    let mut pts = self.active_touches.values();
+                    if let (Some(&p0), Some(&p1)) = (pts.next(), pts.next()) {
+                        let center = egui::pos2((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+                        let dist = p0.distance(p1).max(1.0);
+                        self.prev_pinch = Some((center, dist));
+                    }
+                }
+            }
+
+            egui::TouchPhase::Move => {
+                if !self.active_touches.contains_key(&id) {
+                    return;
+                }
+                self.active_touches.insert(id, pos);
+
+                if self.active_touches.len() >= 2 {
+                    let mut pts = self.active_touches.values();
+                    if let (Some(&p0), Some(&p1)) = (pts.next(), pts.next()) {
+                        let center = egui::pos2((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+                        let dist = p0.distance(p1).max(1.0);
+                        if let Some((prev_center, prev_dist)) = self.prev_pinch {
+                            gesture.pan_delta += center - prev_center;
+                            if prev_dist > 16.0 && dist > 16.0 {
+                                let ratio = (dist / prev_dist).clamp(0.5, 2.0);
+                                gesture.zoom_delta *= ratio;
+                                gesture.zoom_pivot = Some(center);
+                            }
+                        }
+                        self.prev_pinch = Some((center, dist));
+                    }
+                    return;
+                }
+
+                if self.multitouch_active {
+                    return;
+                }
+
+                if let Some(st) = &mut self.single_touch {
+                    if st.id != id {
+                        return;
+                    }
+                    let delta = pos - st.last_pos;
+                    st.last_pos = pos;
+                    let moved_dist = pos.distance(st.start_pos);
+
+                    match pointer_mode {
+                        TouchPointerMode::LeftClick => {
+                            if !st.dragging
+                                && !st.right_clicked
+                                && moved_dist > TOUCH_DRAG_THRESHOLD_PX
+                            {
+                                st.dragging = true;
+                                let (sx, sy) = Self::norm_pos(st.start_pos, image_rect);
+                                let (nx, ny) = Self::norm_pos(pos, image_rect);
+                                self.last_mouse_pos = Some((nx, ny));
+                                self.last_mouse_send = Some(Instant::now());
+                                out.push(InputEvent::MouseMove { x: sx, y: sy });
+                                out.push(InputEvent::MouseButton {
+                                    button: MouseButton::Left,
+                                    pressed: true,
+                                });
+                                out.push(InputEvent::MouseMove { x: nx, y: ny });
+                            } else if st.dragging {
+                                let (nx, ny) = Self::norm_pos(pos, image_rect);
+                                let should_send = match (self.last_mouse_pos, self.last_mouse_send)
+                                {
+                                    (Some((lx, ly)), Some(t)) => {
+                                        ((nx - lx).abs() > 0.0004 || (ny - ly).abs() > 0.0004)
+                                            && t.elapsed() >= Duration::from_millis(8)
+                                    }
+                                    _ => true,
+                                };
+                                if should_send {
+                                    self.last_mouse_pos = Some((nx, ny));
+                                    self.last_mouse_send = Some(Instant::now());
+                                    out.push(InputEvent::MouseMove { x: nx, y: ny });
+                                }
+                            }
+                        }
+                        TouchPointerMode::Pan => {
+                            if !st.dragging && moved_dist > 8.0 {
+                                st.dragging = true;
+                            }
+                            if st.dragging {
+                                if is_zoomed {
+                                    gesture.pan_delta += delta;
+                                } else {
+                                    self.push_scroll_pixels(delta.x, delta.y, out);
+                                }
+                            }
+                        }
+                        TouchPointerMode::Scroll => {
+                            if !st.dragging && moved_dist > 6.0 {
+                                st.dragging = true;
+                            }
+                            if st.dragging {
+                                self.push_scroll_pixels(delta.x, delta.y, out);
+                            }
+                        }
+                        TouchPointerMode::RightClick => {}
+                    }
+                }
+            }
+
+            egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                if self.active_touches.remove(&id).is_none() {
+                    return;
+                }
+
+                if self.active_touches.len() < 2 {
+                    self.prev_pinch = None;
+                }
+
+                if let Some(st) = self.single_touch.take() {
+                    if st.id == id && !self.multitouch_active {
+                        if phase == egui::TouchPhase::Cancel {
+                            if st.dragging && pointer_mode == TouchPointerMode::LeftClick {
+                                out.push(InputEvent::MouseButton {
+                                    button: MouseButton::Left,
+                                    pressed: false,
+                                });
+                            }
+                        } else if st.dragging {
+                            if pointer_mode == TouchPointerMode::LeftClick {
+                                let (nx, ny) = Self::norm_pos(pos, image_rect);
+                                self.last_mouse_pos = Some((nx, ny));
+                                out.push(InputEvent::MouseMove { x: nx, y: ny });
+                                out.push(InputEvent::MouseButton {
+                                    button: MouseButton::Left,
+                                    pressed: false,
+                                });
+                            }
+                        } else if !st.right_clicked {
+                            // Clean quick tap -> exact click at finger position!
+                            // If this is a 2nd/3rd tap near the previous tap within 450ms, snap
+                            // to the exact same Ubuntu pixel so GNOME/GTK's 5px double-click
+                            // distance threshold NEVER rejects finger wobble on small screens.
+                            let btn = if pointer_mode == TouchPointerMode::RightClick {
+                                MouseButton::Right
+                            } else {
+                                MouseButton::Left
+                            };
+                            let now = Instant::now();
+                            let snapped = self.last_tap.and_then(|(prev_pos, prev_norm, prev_btn, prev_t)| {
+                                if prev_btn == btn
+                                    && prev_t.elapsed() <= Duration::from_millis(TOUCH_DOUBLE_TAP_MS)
+                                    && pos.distance(prev_pos) <= TOUCH_DOUBLE_TAP_RADIUS_PX
+                                {
+                                    Some((prev_pos, prev_norm))
+                                } else {
+                                    None
+                                }
+                            });
+
+                            if let Some((prev_pos, (nx, ny))) = snapped {
+                                // Cursor is already at `(nx, ny)` — send clean click with 0px drift!
+                                self.last_mouse_pos = Some((nx, ny));
+                                self.last_tap = Some((prev_pos, (nx, ny), btn, now));
+                            } else {
+                                let (nx, ny) = Self::norm_pos(pos, image_rect);
+                                self.last_mouse_pos = Some((nx, ny));
+                                self.last_tap = Some((pos, (nx, ny), btn, now));
+                                out.push(InputEvent::MouseMove { x: nx, y: ny });
+                            }
+
+                            out.push(InputEvent::MouseButton {
+                                button: btn,
+                                pressed: true,
+                            });
+                            out.push(InputEvent::MouseButton {
+                                button: btn,
+                                pressed: false,
+                            });
+                        }
+                    } else if st.id != id {
+                        self.single_touch = Some(st);
+                    }
+                }
+
+                if self.active_touches.is_empty() {
+                    self.multitouch_active = false;
+                    self.prev_pinch = None;
+                }
+            }
+        }
+    }
+
+    /// Generate a clean synthetic key combo (e.g. Ctrl+Alt+T or Alt+Tab)
+    /// for shortcuts that the host OS normally intercepts.
+    pub fn make_shortcut_events(keys: &[KeyCode]) -> Vec<InputEvent> {
+        let mut events = Vec::with_capacity(keys.len() * 2);
+        for &k in keys {
+            events.push(InputEvent::Key {
+                code: k,
+                pressed: true,
+            });
+        }
+        for &k in keys.iter().rev() {
+            events.push(InputEvent::Key {
+                code: k,
+                pressed: false,
+            });
+        }
+        events
+    }
+
+    /// Convert a text string (e.g. from Android soft keyboard / Quick-Type bar) into
+    /// Ubuntu keyboard press/release events on a standard US QWERTY layout.
+    pub fn text_to_input_events(text: &str) -> Vec<InputEvent> {
+        let mut events = Vec::new();
+        for ch in text.chars() {
+            if let Some((code, shifted)) = map_char_to_key(ch) {
+                if shifted {
+                    events.push(InputEvent::Key {
+                        code: KeyCode::ShiftLeft,
+                        pressed: true,
+                    });
+                }
+                events.push(InputEvent::Key {
+                    code,
+                    pressed: true,
+                });
+                events.push(InputEvent::Key {
+                    code,
+                    pressed: false,
+                });
+                if shifted {
+                    events.push(InputEvent::Key {
+                        code: KeyCode::ShiftLeft,
+                        pressed: false,
+                    });
+                }
+            }
+        }
+        events
+    }
+}
+
+fn map_char_to_key(ch: char) -> Option<(KeyCode, bool)> {
+    let pair = match ch {
+        'a'..='z' => (
+            match ch {
+                'a' => KeyCode::A,
+                'b' => KeyCode::B,
+                'c' => KeyCode::C,
+                'd' => KeyCode::D,
+                'e' => KeyCode::E,
+                'f' => KeyCode::F,
+                'g' => KeyCode::G,
+                'h' => KeyCode::H,
+                'i' => KeyCode::I,
+                'j' => KeyCode::J,
+                'k' => KeyCode::K,
+                'l' => KeyCode::L,
+                'm' => KeyCode::M,
+                'n' => KeyCode::N,
+                'o' => KeyCode::O,
+                'p' => KeyCode::P,
+                'q' => KeyCode::Q,
+                'r' => KeyCode::R,
+                's' => KeyCode::S,
+                't' => KeyCode::T,
+                'u' => KeyCode::U,
+                'v' => KeyCode::V,
+                'w' => KeyCode::W,
+                'x' => KeyCode::X,
+                'y' => KeyCode::Y,
+                'z' => KeyCode::Z,
+                _ => unreachable!(),
+            },
+            false,
+        ),
+        'A'..='Z' => {
+            let (k, _) = map_char_to_key(ch.to_ascii_lowercase())?;
+            (k, true)
+        }
+        '0' => (KeyCode::Digit0, false),
+        '1' => (KeyCode::Digit1, false),
+        '2' => (KeyCode::Digit2, false),
+        '3' => (KeyCode::Digit3, false),
+        '4' => (KeyCode::Digit4, false),
+        '5' => (KeyCode::Digit5, false),
+        '6' => (KeyCode::Digit6, false),
+        '7' => (KeyCode::Digit7, false),
+        '8' => (KeyCode::Digit8, false),
+        '9' => (KeyCode::Digit9, false),
+        ')' => (KeyCode::Digit0, true),
+        '!' => (KeyCode::Digit1, true),
+        '@' => (KeyCode::Digit2, true),
+        '#' => (KeyCode::Digit3, true),
+        '$' => (KeyCode::Digit4, true),
+        '%' => (KeyCode::Digit5, true),
+        '^' => (KeyCode::Digit6, true),
+        '&' => (KeyCode::Digit7, true),
+        '*' => (KeyCode::Digit8, true),
+        '(' => (KeyCode::Digit9, true),
+        ' ' => (KeyCode::Space, false),
+        '\n' | '\r' => (KeyCode::Enter, false),
+        '\t' => (KeyCode::Tab, false),
+        '-' => (KeyCode::Minus, false),
+        '_' => (KeyCode::Minus, true),
+        '=' => (KeyCode::Equal, false),
+        '+' => (KeyCode::Equal, true),
+        '[' => (KeyCode::BracketLeft, false),
+        '{' => (KeyCode::BracketLeft, true),
+        ']' => (KeyCode::BracketRight, false),
+        '}' => (KeyCode::BracketRight, true),
+        '\\' => (KeyCode::Backslash, false),
+        '|' => (KeyCode::Backslash, true),
+        ';' => (KeyCode::Semicolon, false),
+        ':' => (KeyCode::Semicolon, true),
+        '\'' => (KeyCode::Quote, false),
+        '"' => (KeyCode::Quote, true),
+        '`' => (KeyCode::Backquote, false),
+        '~' => (KeyCode::Backquote, true),
+        ',' => (KeyCode::Comma, false),
+        '<' => (KeyCode::Comma, true),
+        '.' => (KeyCode::Period, false),
+        '>' => (KeyCode::Period, true),
+        '/' => (KeyCode::Slash, false),
+        '?' => (KeyCode::Slash, true),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+fn map_mouse_button(btn: egui::PointerButton) -> MouseButton {
+    match btn {
+        egui::PointerButton::Primary => MouseButton::Left,
+        egui::PointerButton::Secondary => MouseButton::Right,
+        egui::PointerButton::Middle => MouseButton::Middle,
+        egui::PointerButton::Extra1 => MouseButton::Back,
+        egui::PointerButton::Extra2 => MouseButton::Forward,
+    }
+}
+
+fn map_egui_key(key: egui::Key) -> Option<KeyCode> {
+    use egui::Key as K;
+    let code = match key {
+        K::A => KeyCode::A,
+        K::B => KeyCode::B,
+        K::C => KeyCode::C,
+        K::D => KeyCode::D,
+        K::E => KeyCode::E,
+        K::F => KeyCode::F,
+        K::G => KeyCode::G,
+        K::H => KeyCode::H,
+        K::I => KeyCode::I,
+        K::J => KeyCode::J,
+        K::K => KeyCode::K,
+        K::L => KeyCode::L,
+        K::M => KeyCode::M,
+        K::N => KeyCode::N,
+        K::O => KeyCode::O,
+        K::P => KeyCode::P,
+        K::Q => KeyCode::Q,
+        K::R => KeyCode::R,
+        K::S => KeyCode::S,
+        K::T => KeyCode::T,
+        K::U => KeyCode::U,
+        K::V => KeyCode::V,
+        K::W => KeyCode::W,
+        K::X => KeyCode::X,
+        K::Y => KeyCode::Y,
+        K::Z => KeyCode::Z,
+
+        K::Num0 => KeyCode::Digit0,
+        K::Num1 => KeyCode::Digit1,
+        K::Num2 => KeyCode::Digit2,
+        K::Num3 => KeyCode::Digit3,
+        K::Num4 => KeyCode::Digit4,
+        K::Num5 => KeyCode::Digit5,
+        K::Num6 => KeyCode::Digit6,
+        K::Num7 => KeyCode::Digit7,
+        K::Num8 => KeyCode::Digit8,
+        K::Num9 => KeyCode::Digit9,
+
+        K::F1 => KeyCode::F1,
+        K::F2 => KeyCode::F2,
+        K::F3 => KeyCode::F3,
+        K::F4 => KeyCode::F4,
+        K::F5 => KeyCode::F5,
+        K::F6 => KeyCode::F6,
+        K::F7 => KeyCode::F7,
+        K::F8 => KeyCode::F8,
+        K::F9 => KeyCode::F9,
+        K::F10 => KeyCode::F10,
+        K::F11 => KeyCode::F11,
+        K::F12 => KeyCode::F12,
+
+        K::ArrowUp => KeyCode::ArrowUp,
+        K::ArrowDown => KeyCode::ArrowDown,
+        K::ArrowLeft => KeyCode::ArrowLeft,
+        K::ArrowRight => KeyCode::ArrowRight,
+        K::Home => KeyCode::Home,
+        K::End => KeyCode::End,
+        K::PageUp => KeyCode::PageUp,
+        K::PageDown => KeyCode::PageDown,
+        K::Insert => KeyCode::Insert,
+        K::Delete => KeyCode::Delete,
+
+        K::Enter => KeyCode::Enter,
+        K::Escape => KeyCode::Escape,
+        K::Backspace => KeyCode::Backspace,
+        K::Tab => KeyCode::Tab,
+        K::Space => KeyCode::Space,
+
+        K::Minus => KeyCode::Minus,
+        K::Equals | K::Plus => KeyCode::Equal,
+        K::OpenBracket => KeyCode::BracketLeft,
+        K::CloseBracket => KeyCode::BracketRight,
+        K::Backslash | K::Pipe => KeyCode::Backslash,
+        K::Semicolon | K::Colon => KeyCode::Semicolon,
+        K::Quote => KeyCode::Quote,
+        K::Backtick => KeyCode::Backquote,
+        K::Comma => KeyCode::Comma,
+        K::Period => KeyCode::Period,
+        K::Slash | K::Questionmark => KeyCode::Slash,
+        _ => return None,
+    };
+    Some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_frame(
+        translator: &mut InputTranslator,
+        ctx: &egui::Context,
+        modifiers: egui::Modifiers,
+        events: Vec<egui::Event>,
+    ) -> Vec<InputEvent> {
+        let canvas_id = egui::Id::new("cfrd_remote_canvas");
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let raw = egui::RawInput {
+            modifiers,
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        let mut collected = Vec::new();
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui.interact(rect, canvas_id, egui::Sense::click());
+            });
+            ctx.memory_mut(|m| {
+                if m.focused().is_none() {
+                    m.request_focus(canvas_id);
+                }
+                m.set_focus_lock_filter(
+                    canvas_id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                );
+            });
+            collected = translator.collect_events(ctx, canvas_id, rect, true);
+        });
+        collected
+    }
+
+    #[test]
+    fn tab_and_arrows_forward_without_stealing_toolbar_focus() {
+        let ctx = egui::Context::default();
+        let mut tr = InputTranslator::default();
+        let canvas_id = egui::Id::new("cfrd_remote_canvas");
+
+        let _ = run_frame(&mut tr, &ctx, egui::Modifiers::NONE, vec![]);
+        let _ = run_frame(&mut tr, &ctx, egui::Modifiers::NONE, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(canvas_id));
+
+        let raw = egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: Some(egui::Key::Tab),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: Some(egui::Key::Tab),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut collected = Vec::new();
+        let _ = ctx.run(raw, |ctx| {
+            egui::TopBottomPanel::top("tb").show(ctx, |ui| {
+                let _ = ui.button("Toolbar Button");
+            });
+            let rect = egui::Rect::from_min_size(egui::pos2(0.0, 30.0), egui::vec2(1280.0, 690.0));
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui.interact(rect, canvas_id, egui::Sense::click());
+            });
+            ctx.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    canvas_id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                );
+            });
+            collected = tr.collect_events(ctx, canvas_id, rect, true);
+        });
+
+        assert_eq!(ctx.memory(|m| m.focused()), Some(canvas_id));
+        assert_eq!(
+            collected,
+            vec![
+                InputEvent::Key {
+                    code: KeyCode::Tab,
+                    pressed: true
+                },
+                InputEvent::Key {
+                    code: KeyCode::Tab,
+                    pressed: false
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn forwards_ctrl_c_and_ctrl_v_even_with_empty_windows_clipboard() {
+        let ctx = egui::Context::default();
+        let mut tr = InputTranslator::default();
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+
+        let ev1 = run_frame(&mut tr, &ctx, ctrl, vec![egui::Event::Copy]);
+        assert_eq!(
+            ev1,
+            vec![
+                InputEvent::Key {
+                    code: KeyCode::ControlLeft,
+                    pressed: true
+                },
+                InputEvent::Key {
+                    code: KeyCode::C,
+                    pressed: true
+                },
+            ]
+        );
+        let ev2 = run_frame(
+            &mut tr,
+            &ctx,
+            ctrl,
+            vec![egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: Some(egui::Key::C),
+                pressed: false,
+                repeat: false,
+                modifiers: ctrl,
+            }],
+        );
+        assert_eq!(
+            ev2,
+            vec![InputEvent::Key {
+                code: KeyCode::C,
+                pressed: false
+            }]
+        );
+
+        let ev3 = run_frame(
+            &mut tr,
+            &ctx,
+            ctrl,
+            vec![egui::Event::Key {
+                key: egui::Key::V,
+                physical_key: Some(egui::Key::V),
+                pressed: false,
+                repeat: false,
+                modifiers: ctrl,
+            }],
+        );
+        assert_eq!(
+            ev3,
+            vec![
+                InputEvent::Key {
+                    code: KeyCode::V,
+                    pressed: true
+                },
+                InputEvent::Key {
+                    code: KeyCode::V,
+                    pressed: false
+                },
+            ]
+        );
+
+        let ev4 = run_frame(
+            &mut tr,
+            &ctx,
+            ctrl,
+            vec![egui::Event::Paste("hello".into())],
+        );
+        assert_eq!(
+            ev4,
+            vec![InputEvent::Key {
+                code: KeyCode::V,
+                pressed: true
+            }]
+        );
+    }
+
+    #[test]
+    fn touch_pinch_to_zoom_and_direct_tap_work_without_duplicate_clicks() {
+        let ctx = egui::Context::default();
+        let mut tr = InputTranslator::default();
+        let canvas_id = egui::Id::new("cfrd_remote_canvas");
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 500.0));
+        let dev = egui::TouchDeviceId(1);
+
+        // 1. Direct touchscreen tap (plus synthetic PointerButton from egui-winit) -> must emit exactly ONE left click!
+        let tap_raw = egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(1),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(500.0, 250.0),
+                    force: None,
+                },
+                egui::Event::PointerButton {
+                    pos: egui::pos2(500.0, 250.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(1),
+                    phase: egui::TouchPhase::End,
+                    pos: egui::pos2(500.0, 250.0),
+                    force: None,
+                },
+                egui::Event::PointerButton {
+                    pos: egui::pos2(500.0, 250.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut tap_events = Vec::new();
+        let _ = ctx.run(tap_raw, |ctx| {
+            let (ev, _) = tr.collect_events_with_gestures(
+                ctx,
+                canvas_id,
+                rect,
+                rect,
+                true,
+                TouchPointerMode::LeftClick,
+                false,
+            );
+            tap_events = ev;
+        });
+        assert_eq!(
+            tap_events,
+            vec![
+                InputEvent::MouseMove { x: 0.5, y: 0.5 },
+                InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: true
+                },
+                InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: false
+                },
+            ]
+        );
+
+        // 2. Two-finger pinch out (100px -> 200px) -> zoom_delta ~ 2.0 and ZERO stray clicks!
+        let pinch_raw = egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(10),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(450.0, 250.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(11),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(550.0, 250.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(10),
+                    phase: egui::TouchPhase::Move,
+                    pos: egui::pos2(400.0, 250.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(11),
+                    phase: egui::TouchPhase::Move,
+                    pos: egui::pos2(600.0, 250.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(10),
+                    phase: egui::TouchPhase::End,
+                    pos: egui::pos2(400.0, 250.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(11),
+                    phase: egui::TouchPhase::End,
+                    pos: egui::pos2(600.0, 250.0),
+                    force: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut pinch_events = Vec::new();
+        let mut pinch_gesture = ViewportGesture::default();
+        let _ = ctx.run(pinch_raw, |ctx| {
+            let (ev, g) = tr.collect_events_with_gestures(
+                ctx,
+                canvas_id,
+                rect,
+                rect,
+                true,
+                TouchPointerMode::LeftClick,
+                false,
+            );
+            pinch_events = ev;
+            pinch_gesture = g;
+        });
+        assert!(pinch_events.is_empty(), "Pinch must not send stray clicks");
+        assert!(
+            (pinch_gesture.zoom_delta - 2.0).abs() < 0.05,
+            "Expected ~2.0x zoom_delta, got {}",
+            pinch_gesture.zoom_delta
+        );
+
+        // 3. Text conversion check
+        let text_events = InputTranslator::text_to_input_events("Hi!");
+        assert_eq!(text_events.len(), 10);
+    }
+
+    #[test]
+    fn double_tap_snaps_coordinates_within_radius_for_reliable_double_click() {
+        let ctx = egui::Context::default();
+        let mut tr = InputTranslator::default();
+        let canvas_id = egui::Id::new("cfrd_remote_canvas");
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(360.0, 202.5));
+        let dev = egui::TouchDeviceId(1);
+
+        // Tap 1 at (180, 101.25) -> norm (0.5, 0.5)
+        let tap1 = egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(1),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(180.0, 101.25),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(1),
+                    phase: egui::TouchPhase::End,
+                    pos: egui::pos2(180.0, 101.25),
+                    force: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut ev1 = Vec::new();
+        let _ = ctx.run(tap1, |ctx| {
+            let (ev, _) = tr.collect_events_with_gestures(
+                ctx,
+                canvas_id,
+                rect,
+                rect,
+                true,
+                TouchPointerMode::LeftClick,
+                false,
+            );
+            ev1 = ev;
+        });
+        assert_eq!(
+            ev1,
+            vec![
+                InputEvent::MouseMove { x: 0.5, y: 0.5 },
+                InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: true,
+                },
+                InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: false,
+                },
+            ]
+        );
+
+        // Tap 2 drifts 10 screen px away -> MUST snap to Tap 1 with NO MouseMove drift!
+        let tap2 = egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(2),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(190.0, 105.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(2),
+                    phase: egui::TouchPhase::End,
+                    pos: egui::pos2(190.0, 105.0),
+                    force: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut ev2 = Vec::new();
+        let _ = ctx.run(tap2, |ctx| {
+            let (ev, _) = tr.collect_events_with_gestures(
+                ctx,
+                canvas_id,
+                rect,
+                rect,
+                true,
+                TouchPointerMode::LeftClick,
+                false,
+            );
+            ev2 = ev;
+        });
+        assert_eq!(
+            ev2,
+            vec![
+                InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: true,
+                },
+                InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: false,
+                },
+            ]
+        );
+    }
+}

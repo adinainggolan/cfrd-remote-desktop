@@ -1,0 +1,82 @@
+name: Build CFRD Binaries
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install NASM for OpenH264 SIMD
+        run: sudo apt-get update && sudo apt-get install -y nasm
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+      - name: Build cfrd-server & cfrd-client (Ubuntu x86_64)
+        run: cargo build --release -p cfrd-server -p cfrd-client
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cfrd-ubuntu-x86_64
+          path: |
+            target/release/cfrd-server
+            target/release/cfrd-client
+
+  build-windows-client:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run client unit tests
+        run: cargo test -p cfrd-client
+      - name: Build cfrd-client.exe (Windows x86_64 native)
+        run: cargo build --release -p cfrd-client
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cfrd-client-windows-x86_64
+          path: target/release/cfrd-client.exe
+
+  build-macos-client:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Install NASM for x86_64 OpenH264 SIMD
+        run: brew install nasm
+      - name: Run client unit tests
+        run: cargo test -p cfrd-client
+      - name: Build macOS Universal .app, .dmg & .zip (Apple Silicon + Intel)
+        run: ./scripts/build-macos.sh universal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cfrd-client-macos-universal
+          path: |
+            dist/CFRD-macOS-universal.dmg
+            dist/CFRD-macOS-universal.zip
+
+  build-android-client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install Android SDK 34, Build-Tools & NDK
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          export PATH="$SDK_ROOT/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+          sdkmanager --sdk_root="$SDK_ROOT" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+      - name: Build signed Android APK (arm64-v8a)
+        run: ./scripts/build-android.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cfrd-client-android-arm64
+          path: dist/cfrd-client-android-arm64.apk
