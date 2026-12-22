@@ -1,3 +1,5 @@
+![CFRD v0.3.0 — Cloudflare Remote Desktop](docs/banner.jpg)
+
 # CFRD — Cloudflare Remote Desktop (Rust)
 
 [![Support me on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/adinainggolan) [![Support via PayPal](https://img.shields.io/badge/Support%20via-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/prp1402)
