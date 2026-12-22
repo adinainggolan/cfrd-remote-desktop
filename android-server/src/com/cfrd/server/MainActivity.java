@@ -972,7 +972,7 @@ public class MainActivity extends Activity implements ScreenCaptureService.Statu
             }
         } catch (Exception ignored) {
         }
-        return "0.5.0";
+        return "0.5.1";
     }
 
     private void openUrl(String url) {
@@ -1260,14 +1260,16 @@ public class MainActivity extends Activity implements ScreenCaptureService.Statu
     }
 
     private static int[] parseSemver(String raw) {
-        int[] out = new int[] { 0, 0, 0 };
+        int[] out = new int[] { 0, 0, 0, 0 };
         if (raw == null) return out;
         String clean = raw.trim();
         if (clean.startsWith("v") || clean.startsWith("V")) {
             clean = clean.substring(1);
         }
+        String revStr = null;
         int dash = clean.indexOf('-');
         if (dash >= 0) {
+            revStr = clean.substring(dash + 1).trim();
             clean = clean.substring(0, dash);
         }
         String[] parts = clean.split("\\.");
@@ -1278,13 +1280,20 @@ public class MainActivity extends Activity implements ScreenCaptureService.Statu
                 out[i] = 0;
             }
         }
+        if (revStr != null && !revStr.isEmpty()) {
+            try {
+                out[3] = Integer.parseInt(revStr);
+            } catch (Exception ignored) {
+                out[3] = 0;
+            }
+        }
         return out;
     }
 
     private static boolean isNewerSemver(String current, String latest) {
         int[] c = parseSemver(current);
         int[] l = parseSemver(latest);
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             if (l[i] != c[i]) {
                 return l[i] > c[i];
             }

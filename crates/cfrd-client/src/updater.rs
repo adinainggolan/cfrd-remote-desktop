@@ -138,14 +138,21 @@ pub enum UpdateCheckState {
     Error(String),
 }
 
-pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
+pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32, u32)> {
     let cleaned = raw.trim().trim_start_matches(['v', 'V']);
-    let core = cleaned.split(['-', '+']).next()?;
+    let without_build = cleaned.split('+').next()?;
+    let (core, rev_part) = match without_build.split_once('-') {
+        Some((c, r)) => (c, Some(r)),
+        None => (without_build, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
     let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
-    Some((major, minor, patch))
+    let rev = rev_part
+        .and_then(|r| r.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor, patch, rev))
 }
 
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
@@ -366,11 +373,13 @@ mod tests {
 
     #[test]
     fn compares_semantic_versions_accurately() {
+        assert!(is_newer_version("v0.5.1", "0.5.0"));
+        assert!(is_newer_version("v0.5.0-1", "0.5.0"));
         assert!(is_newer_version("v0.5.0", "0.4.1"));
         assert!(is_newer_version("0.4.2", "0.4.1"));
         assert!(is_newer_version("v1.0.0", "0.9.9"));
-        assert!(!is_newer_version("v0.4.1", "0.4.1"));
-        assert!(!is_newer_version("v0.4.0", "0.4.1"));
+        assert!(!is_newer_version("v0.5.1", "0.5.1"));
+        assert!(!is_newer_version("v0.5.0", "0.5.1"));
     }
 
     #[test]
