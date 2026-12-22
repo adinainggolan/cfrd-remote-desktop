@@ -95,6 +95,7 @@ pub struct CfrdApp {
     touch_pointer_mode: TouchPointerMode,
     quick_type_text: String,
     sticky_ctrl: bool,
+    sticky_shift: bool,
     sticky_alt: bool,
 
     // Remote Ubuntu lock screen state
@@ -195,6 +196,7 @@ impl CfrdApp {
             touch_pointer_mode: TouchPointerMode::LeftClick,
             quick_type_text: String::new(),
             sticky_ctrl: false,
+            sticky_shift: false,
             sticky_alt: false,
             remote_locked: false,
             lock_message: String::new(),
@@ -500,9 +502,12 @@ impl CfrdApp {
     }
 
     fn send_key_with_sticky(&mut self, key: KeyCode) {
-        let mut combo = Vec::with_capacity(3);
+        let mut combo = Vec::with_capacity(4);
         if self.sticky_ctrl {
             combo.push(KeyCode::ControlLeft);
+        }
+        if self.sticky_shift {
+            combo.push(KeyCode::ShiftLeft);
         }
         if self.sticky_alt {
             combo.push(KeyCode::AltLeft);
@@ -510,6 +515,7 @@ impl CfrdApp {
         combo.push(key);
         self.send_shortcut(&combo);
         self.sticky_ctrl = false;
+        self.sticky_shift = false;
         self.sticky_alt = false;
     }
 
@@ -1790,6 +1796,7 @@ impl CfrdApp {
 
                                     ui.separator();
                                     ui.toggle_value(&mut self.sticky_ctrl, "Ctrl");
+                                    ui.toggle_value(&mut self.sticky_shift, "Shift");
                                     ui.toggle_value(&mut self.sticky_alt, "Alt");
                                     ui.separator();
                                     if ui.button("Esc").clicked() {
@@ -2119,6 +2126,13 @@ impl CfrdApp {
                     TouchPointerMode::LeftClick
                 };
                 let is_zoomed = self.view_zoom > 1.02;
+                let sticky_mods = egui::Modifiers {
+                    alt: self.sticky_alt,
+                    ctrl: self.sticky_ctrl,
+                    shift: self.sticky_shift,
+                    mac_cmd: false,
+                    command: self.sticky_ctrl,
+                };
                 let (events, gesture) = self.input_translator.collect_events_with_gestures(
                     ctx,
                     canvas_id,
@@ -2127,7 +2141,13 @@ impl CfrdApp {
                     allow_keyboard,
                     pointer_mode,
                     is_zoomed,
+                    sticky_mods,
                 );
+                if gesture.consumed_sticky_modifiers {
+                    self.sticky_ctrl = false;
+                    self.sticky_shift = false;
+                    self.sticky_alt = false;
+                }
 
                 if let Some(tex_size) = tex_size_opt {
                     if (gesture.zoom_delta - 1.0).abs() > 0.0005

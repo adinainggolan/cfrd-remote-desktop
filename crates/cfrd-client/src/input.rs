@@ -45,6 +45,8 @@ pub struct ViewportGesture {
     pub pending_long_press: bool,
     /// Triggered by a 3-finger quick tap to toggle the on-screen Quick-Type keyboard.
     pub toggle_keyboard: bool,
+    /// True if a live keyboard event consumed active sticky modifiers (Ctrl/Shift/Alt).
+    pub consumed_sticky_modifiers: bool,
 }
 
 impl Default for ViewportGesture {
@@ -57,6 +59,7 @@ impl Default for ViewportGesture {
             long_press_charge: None,
             pending_long_press: false,
             toggle_keyboard: false,
+            consumed_sticky_modifiers: false,
         }
     }
 }
@@ -92,6 +95,9 @@ pub struct InputTranslator {
     shift_down: bool,
     alt_down: bool,
     pressed_keys: HashSet<KeyCode>,
+    /// Keys whose press was already emitted as a complete press+release via `Event::Text`
+    /// (so their trailing `pressed: false` key-up event is ignored cleanly).
+    text_handled_keys: HashSet<KeyCode>,
     last_mouse_pos: Option<(f32, f32)>,
     last_mouse_send: Option<Instant>,
     scroll_accum_x: f32,
@@ -131,6 +137,7 @@ impl InputTranslator {
         self.shift_down = false;
         self.alt_down = false;
         self.pressed_keys.clear();
+        self.text_handled_keys.clear();
         self.last_mouse_pos = None;
         self.scroll_accum_x = 0.0;
         self.scroll_accum_y = 0.0;
@@ -206,6 +213,40 @@ impl InputTranslator {
         }
     }
 
+    fn emit_char_preserving_shift(&mut self, ch: char, out: &mut Vec<InputEvent>) -> bool {
+        let Some((code, want_shift)) = map_char_to_key(ch) else {
+            return false;
+        };
+        let toggled_shift = want_shift != self.shift_down;
+        if toggled_shift {
+            out.push(InputEvent::Key {
+                code: KeyCode::ShiftLeft,
+                pressed: want_shift,
+            });
+        }
+        out.push(InputEvent::Key {
+            code,
+            pressed: true,
+        });
+        out.push(InputEvent::Key {
+            code,
+            pressed: false,
+        });
+        if toggled_shift {
+            out.push(InputEvent::Key {
+                code: KeyCode::ShiftLeft,
+                pressed: self.shift_down,
+            });
+        }
+        true
+    }
+
+    fn emit_text_preserving_shift(&mut self, text: &str, out: &mut Vec<InputEvent>) {
+        for ch in text.chars() {
+            let _ = self.emit_char_preserving_shift(ch, out);
+        }
+    }
+
     #[allow(dead_code)]
     pub fn collect_events(
         &mut self,
@@ -222,6 +263,7 @@ impl InputTranslator {
             allow_keyboard,
             TouchPointerMode::LeftClick,
             false,
+            egui::Modifiers::NONE,
         );
         events
     }
@@ -237,6 +279,7 @@ impl InputTranslator {
         allow_keyboard: bool,
         pointer_mode: TouchPointerMode,
         is_zoomed: bool,
+        sticky_mods: egui::Modifiers,
     ) -> (Vec<InputEvent>, ViewportGesture) {
         let mut out = Vec::new();
         let mut gesture = ViewportGesture::default();
@@ -244,11 +287,15 @@ impl InputTranslator {
 
         ctx.input(|input| {
             self.multi_touch_moved_this_frame = false;
-            let frame_mods = input.modifiers;
-            let had_key_event = input
-                .events
-                .iter()
-                .any(|e| matches!(e, egui::Event::Key { .. }));
+            let has_sticky = sticky_mods.ctrl || sticky_mods.shift || sticky_mods.alt;
+            let merge_mods = |base: egui::Modifiers| egui::Modifiers {
+                alt: base.alt || sticky_mods.alt,
+                ctrl: base.ctrl || sticky_mods.ctrl,
+                shift: base.shift || sticky_mods.shift,
+                mac_cmd: base.mac_cmd,
+                command: base.command || sticky_mods.ctrl,
+            };
+            let frame_mods = merge_mods(input.modifiers);
             let has_touch_events = input
                 .events
                 .iter()
@@ -263,7 +310,9 @@ impl InputTranslator {
                     .last_touch_activity
                     .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
 
-            for ev in &input.events {
+            let mut skip_text_indices: HashSet<usize> = HashSet::new();
+
+            for (ev_idx, ev) in input.events.iter().enumerate() {
                 match ev {
                     egui::Event::Touch {
                         id, phase, pos, ..
@@ -408,6 +457,9 @@ impl InputTranslator {
                     }
                     // `egui-winit` intercepts Ctrl+C / Ctrl+Shift+C / Ctrl+Insert and emits Event::Copy
                     egui::Event::Copy if allow_keyboard => {
+                        if has_sticky {
+                            gesture.consumed_sticky_modifiers = true;
+                        }
                         self.sync_modifiers(frame_mods, &mut out);
                         if !self.ctrl_down {
                             self.ctrl_down = true;
@@ -419,6 +471,9 @@ impl InputTranslator {
                         self.press_key(KeyCode::C, &mut out);
                     }
                     egui::Event::Cut if allow_keyboard => {
+                        if has_sticky {
+                            gesture.consumed_sticky_modifiers = true;
+                        }
                         self.sync_modifiers(frame_mods, &mut out);
                         if self.ctrl_down {
                             self.press_key(KeyCode::X, &mut out);
@@ -434,6 +489,9 @@ impl InputTranslator {
                         }
                     }
                     egui::Event::Paste(_) if allow_keyboard => {
+                        if has_sticky {
+                            gesture.consumed_sticky_modifiers = true;
+                        }
                         self.sync_modifiers(frame_mods, &mut out);
                         if self.ctrl_down {
                             self.press_key(KeyCode::V, &mut out);
@@ -455,11 +513,81 @@ impl InputTranslator {
                         modifiers,
                         ..
                     } if allow_keyboard => {
-                        self.sync_modifiers(*modifiers, &mut out);
+                        let eff_mods = merge_mods(*modifiers);
+                        self.sync_modifiers(eff_mods, &mut out);
                         let effective_key = physical_key.unwrap_or(*key);
                         if let Some(code) = map_egui_key(effective_key) {
                             if *pressed {
-                                self.press_key(code, &mut out);
+                                if has_sticky {
+                                    gesture.consumed_sticky_modifiers = true;
+                                }
+                                // Check if egui-winit paired this Key press with an Event::Text right after it.
+                                // On Android keyboards (physical or soft), Shift may produce e.g. Event::Text("?")
+                                // alongside Key(Slash, modifiers=NONE). When text shift differs from modifiers.shift
+                                // (and Ctrl/Alt are not active), emit the exact shifted character from Event::Text!
+                                let mut handled_via_text = false;
+                                if !eff_mods.ctrl && !eff_mods.command && !eff_mods.alt {
+                                    if let Some(egui::Event::Text(next_text)) =
+                                        input.events.get(ev_idx + 1)
+                                    {
+                                        let mut chars = next_text.chars();
+                                        if let (Some(ch), None) = (chars.next(), chars.next()) {
+                                            if let Some((text_code, text_shifted)) =
+                                                map_char_to_key(ch)
+                                            {
+                                                skip_text_indices.insert(ev_idx + 1);
+                                                let layout_mismatch = cfg!(target_os = "android")
+                                                    && text_code != code;
+                                                if text_shifted != eff_mods.shift
+                                                    || layout_mismatch
+                                                {
+                                                    if self.emit_char_preserving_shift(ch, &mut out)
+                                                    {
+                                                        self.text_handled_keys.insert(code);
+                                                        handled_via_text = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if !handled_via_text {
+                                    let needs_implied_shift = !eff_mods.shift
+                                        && !eff_mods.ctrl
+                                        && !eff_mods.command
+                                        && !eff_mods.alt
+                                        && matches!(
+                                            *key,
+                                            egui::Key::Questionmark
+                                                | egui::Key::Plus
+                                                | egui::Key::Colon
+                                                | egui::Key::Pipe
+                                        );
+                                    if needs_implied_shift {
+                                        out.push(InputEvent::Key {
+                                            code: KeyCode::ShiftLeft,
+                                            pressed: true,
+                                        });
+                                        out.push(InputEvent::Key {
+                                            code,
+                                            pressed: true,
+                                        });
+                                        out.push(InputEvent::Key {
+                                            code,
+                                            pressed: false,
+                                        });
+                                        out.push(InputEvent::Key {
+                                            code: KeyCode::ShiftLeft,
+                                            pressed: false,
+                                        });
+                                        self.text_handled_keys.insert(code);
+                                    } else {
+                                        self.press_key(code, &mut out);
+                                    }
+                                }
+                            } else if self.text_handled_keys.remove(&code) {
+                                // Already emitted full press+release via text/implied-shift path.
                             } else {
                                 let was_swallowed_shortcut = !self.pressed_keys.contains(&code)
                                     && matches!(
@@ -478,9 +606,17 @@ impl InputTranslator {
                         }
                     }
                     egui::Event::Text(text)
-                        if allow_keyboard && cfg!(target_os = "android") && !had_key_event =>
+                        if allow_keyboard
+                            && cfg!(target_os = "android")
+                            && !skip_text_indices.contains(&ev_idx) =>
                     {
-                        out.extend(Self::text_to_input_events(text));
+                        self.sync_modifiers(frame_mods, &mut out);
+                        if !self.ctrl_down && !self.alt_down {
+                            if has_sticky {
+                                gesture.consumed_sticky_modifiers = true;
+                            }
+                            self.emit_text_preserving_shift(text, &mut out);
+                        }
                     }
                     _ => {}
                 }
@@ -1384,6 +1520,7 @@ mod tests {
                 true,
                 TouchPointerMode::LeftClick,
                 false,
+                egui::Modifiers::NONE,
             );
             tap_events = ev;
         });
@@ -1447,6 +1584,7 @@ mod tests {
                 true,
                 TouchPointerMode::LeftClick,
                 false,
+                egui::Modifiers::NONE,
             );
             right_ev = ev;
         });
@@ -1525,6 +1663,7 @@ mod tests {
                 true,
                 TouchPointerMode::LeftClick,
                 false,
+                egui::Modifiers::NONE,
             );
             pinch_events = ev;
             pinch_gesture = g;
@@ -1591,6 +1730,7 @@ mod tests {
                 true,
                 TouchPointerMode::LeftClick,
                 false,
+                egui::Modifiers::NONE,
             );
             scroll_ev = ev;
         });
@@ -1657,6 +1797,7 @@ mod tests {
                 true,
                 TouchPointerMode::LeftClick,
                 false,
+                egui::Modifiers::NONE,
             );
             kb_toggled = g.toggle_keyboard;
         });
@@ -1701,6 +1842,7 @@ mod tests {
                 true,
                 TouchPointerMode::LeftClick,
                 false,
+                egui::Modifiers::NONE,
             );
             ev1 = ev;
         });
@@ -1751,6 +1893,7 @@ mod tests {
                 true,
                 TouchPointerMode::LeftClick,
                 false,
+                egui::Modifiers::NONE,
             );
             ev2 = ev;
             g2 = g;
@@ -1772,5 +1915,146 @@ mod tests {
             g2.visual_feedback,
             Some((_, TouchVisualKind::DoubleTap))
         ));
+    }
+
+    #[test]
+    fn android_shifted_question_mark_and_sticky_modifiers_work() {
+        let ctx = egui::Context::default();
+        let mut tr = InputTranslator::default();
+        let canvas_id = egui::Id::new("cfrd_remote_canvas");
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+
+        // 1. Soft/tablet keyboard sends Questionmark/Slash with modifiers=NONE + Event::Text("?")
+        let q_press = egui::RawInput {
+            focused: true,
+            modifiers: egui::Modifiers::NONE,
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::Questionmark,
+                    physical_key: Some(egui::Key::Slash),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text("?".into()),
+                egui::Event::Key {
+                    key: egui::Key::Questionmark,
+                    physical_key: Some(egui::Key::Slash),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut q_ev = Vec::new();
+        let _ = ctx.run(q_press, |ctx| {
+            let (ev, _) = tr.collect_events_with_gestures(
+                ctx,
+                canvas_id,
+                rect,
+                rect,
+                true,
+                TouchPointerMode::LeftClick,
+                false,
+                egui::Modifiers::NONE,
+            );
+            q_ev = ev;
+        });
+        assert_eq!(
+            q_ev,
+            vec![
+                InputEvent::Key { code: KeyCode::ShiftLeft, pressed: true },
+                InputEvent::Key { code: KeyCode::Slash, pressed: true },
+                InputEvent::Key { code: KeyCode::Slash, pressed: false },
+                InputEvent::Key { code: KeyCode::ShiftLeft, pressed: false },
+            ]
+        );
+
+        // 2. Physical Shift held + Slash pressed -> Shift stays held, Slash pressed cleanly
+        let shift_mods = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let phys_q = egui::RawInput {
+            focused: true,
+            modifiers: shift_mods,
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::Questionmark,
+                    physical_key: Some(egui::Key::Slash),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: shift_mods,
+                },
+                egui::Event::Text("?".into()),
+            ],
+            ..Default::default()
+        };
+        let mut phys_ev = Vec::new();
+        let _ = ctx.run(phys_q, |ctx| {
+            let (ev, _) = tr.collect_events_with_gestures(
+                ctx,
+                canvas_id,
+                rect,
+                rect,
+                true,
+                TouchPointerMode::LeftClick,
+                false,
+                egui::Modifiers::NONE,
+            );
+            phys_ev = ev;
+        });
+        assert_eq!(
+            phys_ev,
+            vec![
+                InputEvent::Key { code: KeyCode::ShiftLeft, pressed: true },
+                InputEvent::Key { code: KeyCode::Slash, pressed: true },
+            ]
+        );
+
+        // 3. Sticky Ctrl from touch bar + pressing 'c' sends Ctrl+C and marks sticky consumed
+        tr.reset();
+        let sticky_ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let c_raw = egui::RawInput {
+            focused: true,
+            modifiers: egui::Modifiers::NONE,
+            events: vec![egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: Some(egui::Key::C),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut c_ev = Vec::new();
+        let mut consumed = false;
+        let _ = ctx.run(c_raw, |ctx| {
+            let (ev, g) = tr.collect_events_with_gestures(
+                ctx,
+                canvas_id,
+                rect,
+                rect,
+                true,
+                TouchPointerMode::LeftClick,
+                false,
+                sticky_ctrl,
+            );
+            c_ev = ev;
+            consumed = g.consumed_sticky_modifiers;
+        });
+        assert!(consumed);
+        assert_eq!(
+            c_ev,
+            vec![
+                InputEvent::Key { code: KeyCode::ControlLeft, pressed: true },
+                InputEvent::Key { code: KeyCode::C, pressed: true },
+            ]
+        );
     }
 }
