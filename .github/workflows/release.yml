@@ -87,8 +87,12 @@ jobs:
           sdkmanager --sdk_root="$SDK_ROOT" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
       - name: Build signed Android Client APK (arm64-v8a)
+        env:
+          CFRD_ANDROID_KEYSTORE_B64: ${{ secrets.CFRD_ANDROID_KEYSTORE_B64 }}
         run: ./scripts/build-android.sh
       - name: Build signed Android Server APK (arm64-v8a)
+        env:
+          CFRD_ANDROID_KEYSTORE_B64: ${{ secrets.CFRD_ANDROID_KEYSTORE_B64 }}
         run: ./scripts/build-android-server.sh
       - uses: actions/upload-artifact@v4
         with:

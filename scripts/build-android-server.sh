@@ -115,12 +115,20 @@ echo "[6/6] Aligning & signing Android Server APK..."
 "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$WORK_DIR/unaligned.apk" "$WORK_DIR/aligned.apk"
 
 KEYSTORE="${CFRD_ANDROID_KEYSTORE:-$ANDROID_HOME/cfrd-debug.keystore}"
-if [ ! -f "$KEYSTORE" ]; then
+KS_PASS="${CFRD_ANDROID_KEYSTORE_PASS:-android}"
+KEY_ALIAS="${CFRD_ANDROID_KEY_ALIAS:-cfrd}"
+KEY_PASS="${CFRD_ANDROID_KEY_PASS:-$KS_PASS}"
+
+if [ -n "${CFRD_ANDROID_KEYSTORE_B64:-}" ]; then
+    KEYSTORE="$WORK_DIR/ci-release.keystore"
+    printf '%s' "$CFRD_ANDROID_KEYSTORE_B64" | base64 -d > "$KEYSTORE"
+    echo "  Using persistent signing keystore from CFRD_ANDROID_KEYSTORE_B64"
+elif [ ! -f "$KEYSTORE" ]; then
     "$JAVA_HOME/bin/keytool" -genkeypair \
         -keystore "$KEYSTORE" \
-        -storepass android \
-        -alias cfrd \
-        -keypass android \
+        -storepass "$KS_PASS" \
+        -alias "$KEY_ALIAS" \
+        -keypass "$KEY_PASS" \
         -keyalg RSA \
         -keysize 2048 \
         -validity 10000 \
@@ -131,9 +139,9 @@ mkdir -p dist
 OUT_APK="dist/cfrd-server-android-arm64.apk"
 "$BUILD_TOOLS_DIR/apksigner" sign \
     --ks "$KEYSTORE" \
-    --ks-key-alias cfrd \
-    --ks-pass pass:android \
-    --key-pass pass:android \
+    --ks-key-alias "$KEY_ALIAS" \
+    --ks-pass "pass:$KS_PASS" \
+    --key-pass "pass:$KEY_PASS" \
     --out "$OUT_APK" \
     "$WORK_DIR/aligned.apk"
 
