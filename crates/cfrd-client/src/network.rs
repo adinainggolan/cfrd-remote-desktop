@@ -169,6 +169,8 @@ pub fn normalize_ws_url(raw: &str) -> Result<String> {
         format!("wss://{rest}")
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
         format!("ws://{rest}")
+    } else if trimmed.contains("://") {
+        bail!("Skema URL tidak didukung (harus ws://, wss://, http://, atau https://)");
     } else if trimmed.starts_with("127.0.0.1")
         || trimmed.starts_with("localhost")
         || trimmed.starts_with("192.168.")
@@ -181,6 +183,10 @@ pub fn normalize_ws_url(raw: &str) -> Result<String> {
 
     let mut parsed = url::Url::parse(&with_scheme)
         .with_context(|| format!("URL tidak valid: '{raw}'"))?;
+
+    if parsed.scheme() != "ws" && parsed.scheme() != "wss" {
+        bail!("Skema URL tidak didukung (harus ws:// atau wss://)");
+    }
 
     if parsed.path().is_empty() || parsed.path() == "/" {
         parsed.set_path("/ws");
@@ -273,13 +279,11 @@ async fn run_session(
         .await
         .context("Timeout menunggu challenge autentikasi dari server")??;
 
-    let (server_proto, nonce, hostname, display_backend) = match challenge {
+    let (server_proto, nonce) = match challenge {
         ServerMessage::AuthChallenge {
             protocol_version,
             nonce,
-            hostname,
-            display_backend,
-        } => (protocol_version, nonce, hostname, display_backend),
+        } => (protocol_version, nonce),
         other => bail!("Pesan awal tak terduga dari server: {other:?}"),
     };
 
@@ -317,15 +321,17 @@ async fn run_session(
         .await
         .context("Timeout menunggu hasil autentikasi")??;
 
-    let (width, height) = match auth_result {
+    let (width, height, hostname, display_backend) = match auth_result {
         ServerMessage::AuthResult {
             ok: true,
             width,
             height,
+            hostname,
+            display_backend,
             message,
         } => {
             info!("Authenticated: {message}");
-            (width, height)
+            (width, height, hostname, display_backend)
         }
         ServerMessage::AuthResult {
             ok: false,
@@ -631,6 +637,7 @@ async fn run_session(
                                 dest_dir: local_dest_dir,
                                 file: None,
                                 saved_path: None,
+                                expected_total: 0,
                                 received: 0,
                             },
                         );
@@ -908,24 +915,56 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB safety cap
+
 struct ActiveDownload {
     dest_dir: PathBuf,
     file: Option<File>,
     saved_path: Option<PathBuf>,
+    expected_total: u64,
     received: u64,
 }
 
-fn unique_local_path(dir: &Path, file_name: &str) -> PathBuf {
-    let base = Path::new(file_name)
+fn sanitize_local_filename(raw: &str) -> String {
+    let base = Path::new(raw)
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("download.bin");
-    let candidate = dir.join(base);
+        .unwrap_or("")
+        .trim();
+    let clean: String = base
+        .chars()
+        .filter(|c| !c.is_control() && *c != '/' && *c != '\\' && *c != ':' && *c != '*' && *c != '?' && *c != '"' && *c != '<' && *c != '>' && *c != '|')
+        .collect();
+    let clean = clean.trim_matches(|c| c == '.' || c == ' ');
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return "download.bin".to_string();
+    }
+    let stem_upper = Path::new(clean)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(clean)
+        .to_ascii_uppercase();
+    let is_win_reserved = matches!(
+        stem_upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if is_win_reserved {
+        format!("_{clean}")
+    } else {
+        clean.to_string()
+    }
+}
+
+fn unique_local_path(dir: &Path, file_name: &str) -> PathBuf {
+    let base = sanitize_local_filename(file_name);
+    let candidate = dir.join(&base);
     if !candidate.exists() {
         return candidate;
     }
-    let p = Path::new(base);
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(base);
+    let p = Path::new(&base);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(&base);
     let ext = p.extension().and_then(|s| s.to_str());
     for i in 1..=999 {
         let name = match ext {
@@ -952,7 +991,12 @@ fn handle_download_chunk(
     event_tx: &mpsc::UnboundedSender<NetworkEvent>,
 ) {
     if let Some(err) = error {
-        active.remove(&transfer_id);
+        if let Some(removed) = active.remove(&transfer_id) {
+            drop(removed.file);
+            if let Some(p) = removed.saved_path {
+                let _ = std::fs::remove_file(p);
+            }
+        }
         let _ = event_tx.send(NetworkEvent::TransferProgress {
             transfer_id,
             is_upload: false,
@@ -966,9 +1010,55 @@ fn handle_download_chunk(
         return;
     }
 
+    if total_size > MAX_DOWNLOAD_BYTES {
+        if let Some(removed) = active.remove(&transfer_id) {
+            drop(removed.file);
+            if let Some(p) = removed.saved_path {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        let _ = event_tx.send(NetworkEvent::TransferProgress {
+            transfer_id,
+            is_upload: false,
+            file_name,
+            transferred: 0,
+            total: total_size,
+            done: true,
+            saved_path: None,
+            error: Some("Ukuran file unduhan melebihi batas aman 512 MiB.".into()),
+        });
+        return;
+    }
+
     let Some(dl) = active.get_mut(&transfer_id) else {
         return;
     };
+    if dl.expected_total == 0 && total_size > 0 {
+        dl.expected_total = total_size;
+    }
+
+    let next_received = dl.received.saturating_add(data.len() as u64);
+    if next_received > MAX_DOWNLOAD_BYTES
+        || (dl.expected_total > 0 && next_received > dl.expected_total)
+    {
+        if let Some(removed) = active.remove(&transfer_id) {
+            drop(removed.file);
+            if let Some(p) = removed.saved_path {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        let _ = event_tx.send(NetworkEvent::TransferProgress {
+            transfer_id,
+            is_upload: false,
+            file_name,
+            transferred: 0,
+            total: total_size,
+            done: true,
+            saved_path: None,
+            error: Some("Server mengirim data melebihi ukuran file yang dijanjikan.".into()),
+        });
+        return;
+    }
 
     if dl.file.is_none() {
         let _ = std::fs::create_dir_all(&dl.dest_dir);
@@ -1193,5 +1283,15 @@ mod tests {
             normalize_ws_url("wss://remote.example.com/ws").unwrap(),
             "wss://remote.example.com/ws"
         );
+        assert!(normalize_ws_url("ftp://remote.example.com").is_err());
+        assert!(normalize_ws_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn sanitizes_local_download_filenames() {
+        assert_eq!(sanitize_local_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_local_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_local_filename(".."), "download.bin");
+        assert_eq!(sanitize_local_filename("report\x00.pdf"), "report.pdf");
     }
 }

@@ -264,6 +264,12 @@ pub extern "system" fn Java_com_cfrd_server_NativeServer_nativeStartServer<'loca
         quality: 68,
         fps: 30,
         scale: 100,
+        file_root: if home_dir_str.trim().is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(home_dir_str.trim()))
+        },
+        disable_file_transfer: false,
     };
 
     std::thread::Builder::new()

@@ -88,13 +88,13 @@ pub enum ServerMessage {
     AuthChallenge {
         protocol_version: u32,
         nonce: [u8; 32],
-        hostname: String,
-        display_backend: String,
     },
     AuthResult {
         ok: bool,
         width: u32,
         height: u32,
+        hostname: String,
+        display_backend: String,
         message: String,
     },
     VideoFrame {
@@ -211,13 +211,25 @@ pub enum ClientMessage {
     },
 }
 
+fn bincode_decode_options() -> impl bincode::Options {
+    use bincode::Options;
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(crate::MAX_MESSAGE_BYTES as u64)
+}
+
 impl ServerMessage {
     pub fn to_bytes(&self) -> Result<Vec<u8>, bincode::Error> {
         bincode::serialize(self)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, bincode::Error> {
-        bincode::deserialize(bytes)
+        use bincode::Options;
+        if bytes.len() > crate::MAX_MESSAGE_BYTES {
+            return Err(Box::new(bincode::ErrorKind::SizeLimit));
+        }
+        bincode_decode_options().deserialize(bytes)
     }
 }
 
@@ -227,7 +239,11 @@ impl ClientMessage {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, bincode::Error> {
-        bincode::deserialize(bytes)
+        use bincode::Options;
+        if bytes.len() > crate::MAX_MESSAGE_BYTES {
+            return Err(Box::new(bincode::ErrorKind::SizeLimit));
+        }
+        bincode_decode_options().deserialize(bytes)
     }
 }
 

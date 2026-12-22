@@ -56,8 +56,12 @@ async fn main() -> Result<()> {
     print_startup_banner(&cfg, &backend_name, &password, &tunnel);
 
     // 6. Run server until Ctrl+C / SIGTERM
+    let file_policy = cfrd_server::files::FilePolicy {
+        root: cfg.file_root.clone(),
+        disabled: cfg.disable_file_transfer,
+    };
     tokio::select! {
-        res = server::run_ws_server(listener, password, display, initial_settings, locked_rx) => {
+        res = server::run_ws_server_with_file_policy(listener, password, display, initial_settings, locked_rx, file_policy) => {
             if let Err(err) = res {
                 error!("WebSocket server error: {err:#}");
             }
@@ -107,8 +111,12 @@ fn print_startup_banner(
     if let Some(http_url) = &tunnel.public_http_url {
         println!("  Public HTTPS    : {http_url}");
     }
+    let hide_pw = std::env::var("CFRD_HIDE_PASSWORD_LOG")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let display_pw = if hide_pw { "<hidden (CFRD_HIDE_PASSWORD_LOG=1)>" } else { password };
     println!("  Client URL      : {connect_url}");
-    println!("  Password        : {password}");
+    println!("  Password        : {display_pw}");
     println!("==================================================================");
     println!("  Buka CFRD Client (Windows/macOS/Ubuntu/Android), masukkan URL & Password.");
     println!("  Tekan Ctrl+C untuk menghentikan server dan Cloudflare Tunnel.");

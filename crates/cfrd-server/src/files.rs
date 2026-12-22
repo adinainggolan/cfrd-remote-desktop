@@ -10,6 +10,22 @@ use tokio::sync::mpsc;
 pub const FILE_CHUNK_SIZE: usize = 256 * 1024; // 256 KiB per WebSocket chunk
 pub const MAX_TRANSFER_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB safety cap
 const MAX_DIR_ENTRIES: usize = 2000;
+const MAX_ACTIVE_UPLOADS: usize = 8;
+
+#[derive(Debug, Clone, Default)]
+pub struct FilePolicy {
+    /// Confine all file operations to this directory (defaults to `$HOME` / `CFRD_HOME_DIR`).
+    pub root: Option<PathBuf>,
+    /// When true, all file listing, upload, and download requests are rejected.
+    pub disabled: bool,
+}
+
+impl FilePolicy {
+    pub fn effective_root(&self) -> PathBuf {
+        let base = self.root.clone().unwrap_or_else(default_home_dir);
+        fs::canonicalize(&base).unwrap_or(base)
+    }
+}
 
 fn default_home_dir() -> PathBuf {
     if let Some(custom) = std::env::var_os("CFRD_HOME_DIR") {
@@ -21,47 +37,119 @@ fn default_home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 
-pub fn resolve_directory(raw: &str) -> PathBuf {
+pub fn resolve_directory_with_root(raw: &str, root: &Path) -> PathBuf {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "~" {
-        return default_home_dir();
+        return root.to_path_buf();
     }
     if trimmed == "~/Downloads" {
         if let Some(d) = dirs::download_dir() {
-            return d;
+            if d.starts_with(root) {
+                return d;
+            }
         }
-        let h = default_home_dir();
-        let candidate = h.join("Downloads");
+        let candidate = root.join("Downloads");
         if candidate.exists() {
             return candidate;
         }
-        return h;
+        return root.to_path_buf();
     }
     if trimmed == "~/Desktop" {
         if let Some(d) = dirs::desktop_dir() {
-            return d;
+            if d.starts_with(root) {
+                return d;
+            }
         }
-        let h = default_home_dir();
-        let candidate = h.join("Desktop");
+        let candidate = root.join("Desktop");
         if candidate.exists() {
             return candidate;
         }
-        return h;
+        return root.to_path_buf();
     }
     if let Some(rest) = trimmed.strip_prefix("~/") {
-        return default_home_dir().join(rest);
+        return root.join(rest);
     }
-    PathBuf::from(trimmed)
+    let p = PathBuf::from(trimmed);
+    if p.is_relative() {
+        root.join(p)
+    } else {
+        p
+    }
 }
 
-pub fn list_directory(raw_path: &str) -> ServerMessage {
-    let target = resolve_directory(raw_path);
-    let canonical = fs::canonicalize(&target).unwrap_or(target);
+pub fn resolve_directory(raw: &str) -> PathBuf {
+    resolve_directory_with_root(raw, &default_home_dir())
+}
+
+/// Resolve and verify that `raw` stays strictly inside `policy.effective_root()`.
+fn resolve_confined_path(
+    raw: &str,
+    policy: &FilePolicy,
+    must_exist: bool,
+) -> Result<(PathBuf, PathBuf), String> {
+    if policy.disabled {
+        return Err("Transfer file dinonaktifkan oleh konfigurasi server.".into());
+    }
+    let root = policy.effective_root();
+    let candidate = resolve_directory_with_root(raw, &root);
+
+    if must_exist {
+        let canonical = fs::canonicalize(&candidate)
+            .map_err(|err| format!("Path tidak ditemukan atau tidak dapat diakses: {err}"))?;
+        if !canonical.starts_with(&root) {
+            return Err("Akses ditolak: path berada di luar direktori yang diizinkan.".into());
+        }
+        return Ok((root, canonical));
+    }
+
+    // For upload target directories that may not exist yet, canonicalize nearest existing ancestor.
+    let mut existing = candidate.as_path();
+    let mut tail_components: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err("Path tujuan tidak valid.".into());
+        };
+        if name == ".." || name == "." {
+            return Err("Path tujuan tidak boleh mengandung komponen '..' atau '.'.".into());
+        }
+        tail_components.push(name.to_os_string());
+        existing = existing
+            .parent()
+            .ok_or_else(|| "Path tujuan tidak valid.".to_string())?;
+    }
+    let mut resolved = fs::canonicalize(existing)
+        .map_err(|err| format!("Direktori induk tidak dapat diakses: {err}"))?;
+    if !resolved.starts_with(&root) {
+        return Err("Akses ditolak: path tujuan berada di luar direktori yang diizinkan.".into());
+    }
+    for comp in tail_components.into_iter().rev() {
+        resolved.push(comp);
+    }
+    Ok((root, resolved))
+}
+
+pub fn list_directory(raw_path: &str, policy: &FilePolicy) -> ServerMessage {
+    let (root, canonical) = match resolve_confined_path(raw_path, policy, true) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return ServerMessage::FileListResult {
+                path: raw_path.to_string(),
+                parent_path: None,
+                entries: Vec::new(),
+                error: Some(err),
+            };
+        }
+    };
     let display_path = canonical.to_string_lossy().to_string();
-    let parent_path = canonical
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .filter(|p| !p.is_empty() && p != &display_path);
+    let parent_path = if canonical == root {
+        None
+    } else {
+        canonical
+            .parent()
+            .filter(|p| p.starts_with(&root))
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|p| !p.is_empty() && p != &display_path)
+    };
 
     let read_dir = match fs::read_dir(&canonical) {
         Ok(rd) => rd,
@@ -157,6 +245,15 @@ pub struct UploadManager {
     active: HashMap<u64, ActiveUpload>,
 }
 
+impl Drop for UploadManager {
+    fn drop(&mut self) {
+        for (_, up) in self.active.drain() {
+            drop(up.file);
+            let _ = fs::remove_file(up.dest_path);
+        }
+    }
+}
+
 impl UploadManager {
     pub fn start_upload(
         &mut self,
@@ -164,7 +261,28 @@ impl UploadManager {
         dir_path: &str,
         file_name: &str,
         total_size: u64,
+        policy: &FilePolicy,
     ) -> ServerMessage {
+        if policy.disabled {
+            return ServerMessage::FileUploadAck {
+                transfer_id,
+                received_bytes: 0,
+                done: true,
+                saved_path: None,
+                error: Some("Transfer file dinonaktifkan oleh konfigurasi server.".into()),
+            };
+        }
+
+        if self.active.len() >= MAX_ACTIVE_UPLOADS {
+            return ServerMessage::FileUploadAck {
+                transfer_id,
+                received_bytes: 0,
+                done: true,
+                saved_path: None,
+                error: Some("Terlalu banyak upload aktif bersamaan.".into()),
+            };
+        }
+
         if total_size > MAX_TRANSFER_BYTES {
             return ServerMessage::FileUploadAck {
                 transfer_id,
@@ -185,10 +303,22 @@ impl UploadManager {
             };
         };
 
-        let target_dir = if dir_path.trim().is_empty() {
-            resolve_directory("~/Downloads")
+        let raw_dir = if dir_path.trim().is_empty() {
+            "~/Downloads"
         } else {
-            resolve_directory(dir_path)
+            dir_path
+        };
+        let target_dir = match resolve_confined_path(raw_dir, policy, false) {
+            Ok((_root, dir)) => dir,
+            Err(err) => {
+                return ServerMessage::FileUploadAck {
+                    transfer_id,
+                    received_bytes: 0,
+                    done: true,
+                    saved_path: None,
+                    error: Some(err),
+                };
+            }
         };
         if let Err(err) = fs::create_dir_all(&target_dir) {
             return ServerMessage::FileUploadAck {
@@ -317,9 +447,24 @@ impl UploadManager {
 pub async fn stream_download(
     transfer_id: u64,
     remote_path: String,
+    policy: FilePolicy,
     out_tx: mpsc::UnboundedSender<ServerMessage>,
 ) {
-    let path = resolve_directory(&remote_path);
+    let path = match resolve_confined_path(&remote_path, &policy, true) {
+        Ok((_root, p)) => p,
+        Err(err) => {
+            let _ = out_tx.send(ServerMessage::FileDownloadChunk {
+                transfer_id,
+                file_name: "download.bin".to_string(),
+                total_size: 0,
+                offset: 0,
+                data: Vec::new(),
+                eof: true,
+                error: Some(err),
+            });
+            return;
+        }
+    };
     let file_name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -438,5 +583,56 @@ pub async fn stream_download(
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confines_file_access_to_root_and_blocks_traversal() {
+        let root = std::env::temp_dir().join(format!("cfrd-sec-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let policy = FilePolicy {
+            root: Some(root.clone()),
+            disabled: false,
+        };
+
+        // Valid relative & root listing
+        match list_directory("", &policy) {
+            ServerMessage::FileListResult { error: None, .. } => {}
+            other => panic!("expected ok list_directory, got {other:?}"),
+        }
+
+        // Traversal outside root must fail
+        match list_directory("../../../../etc", &policy) {
+            ServerMessage::FileListResult { error: Some(_), .. } => {}
+            other => panic!("expected traversal error, got {other:?}"),
+        }
+
+        // Upload outside root must fail
+        let mut mgr = UploadManager::default();
+        match mgr.start_upload(1, "/tmp", "evil.txt", 10, &policy) {
+            ServerMessage::FileUploadAck {
+                error: Some(_),
+                done: true,
+                ..
+            } => {}
+            other => panic!("expected confined upload rejection, got {other:?}"),
+        }
+
+        // Disabled policy must reject
+        let disabled = FilePolicy {
+            root: Some(root.clone()),
+            disabled: true,
+        };
+        match list_directory("", &disabled) {
+            ServerMessage::FileListResult { error: Some(_), .. } => {}
+            other => panic!("expected disabled error, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

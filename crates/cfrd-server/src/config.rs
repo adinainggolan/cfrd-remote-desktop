@@ -101,4 +101,12 @@ pub struct ServerConfig {
     /// Initial resolution scale percentage (25-100)
     #[arg(long, default_value_t = 100, env = "CFRD_SCALE")]
     pub scale: u8,
+
+    /// Confine file browser & file transfers to this directory (defaults to $HOME)
+    #[arg(long, env = "CFRD_FILE_ROOT")]
+    pub file_root: Option<std::path::PathBuf>,
+
+    /// Disable remote file listing, upload, and download completely
+    #[arg(long, default_value_t = false, env = "CFRD_DISABLE_FILE_TRANSFER")]
+    pub disable_file_transfer: bool,
 }

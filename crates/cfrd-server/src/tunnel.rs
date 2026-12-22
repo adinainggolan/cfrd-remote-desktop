@@ -141,8 +141,9 @@ impl TunnelGuard {
             args.push("--protocol");
             args.push("http2");
         }
-        args.extend(["run", "--token", token]);
+        args.push("run");
         cmd.args(&args)
+            .env("TUNNEL_TOKEN", token)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

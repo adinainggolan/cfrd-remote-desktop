@@ -1,5 +1,6 @@
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -10,16 +11,71 @@ use cfrd_protocol::{
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 use crate::backend::DisplayHandle;
 use crate::encoder::{RawI420Frame, SessionEncoder};
+use crate::files::FilePolicy;
 
 const MAX_IN_FLIGHT_FRAMES: u64 = 5;
+const MAX_CONCURRENT_CONNECTIONS: usize = 32;
+const AUTH_MAX_FAILURES: u32 = 5;
+const AUTH_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_BLOCK_DURATION: Duration = Duration::from_secs(60);
+const MAX_UNLOCK_FAILURES_PER_SESSION: u32 = 5;
+
+#[derive(Default)]
+struct AuthRateLimiter {
+    entries: Mutex<HashMap<IpAddr, (u32, Instant, Option<Instant>)>>,
+}
+
+impl AuthRateLimiter {
+    fn is_blocked(&self, ip: IpAddr) -> bool {
+        let Ok(mut map) = self.entries.lock() else {
+            return false;
+        };
+        if let Some((_, _, Some(until))) = map.get(&ip) {
+            if Instant::now() < *until {
+                return true;
+            }
+            map.remove(&ip);
+        }
+        false
+    }
+
+    fn record_failure(&self, ip: IpAddr) {
+        let Ok(mut map) = self.entries.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if map.len() > 1024 {
+            map.retain(|_, (_, first, blocked)| {
+                blocked.map(|u| now < u).unwrap_or_else(|| now.duration_since(*first) < AUTH_WINDOW)
+            });
+        }
+        let entry = map.entry(ip).or_insert((0, now, None));
+        if now.duration_since(entry.1) > AUTH_WINDOW {
+            *entry = (1, now, None);
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+            if entry.0 >= AUTH_MAX_FAILURES {
+                entry.2 = Some(now + AUTH_BLOCK_DURATION);
+            }
+        }
+    }
+
+    fn record_success(&self, ip: IpAddr) {
+        if let Ok(mut map) = self.entries.lock() {
+            map.remove(&ip);
+        }
+    }
+}
 
 pub struct SharedServerState {
     pub password: String,
@@ -30,6 +86,8 @@ pub struct SharedServerState {
     pub frames_rx: watch::Receiver<Option<Arc<RawI420Frame>>>,
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub locked_rx: watch::Receiver<bool>,
+    pub file_policy: FilePolicy,
+    auth_limiter: AuthRateLimiter,
 }
 
 pub async fn run_ws_server(
@@ -38,6 +96,25 @@ pub async fn run_ws_server(
     display: DisplayHandle,
     default_settings: StreamSettings,
     locked_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    run_ws_server_with_file_policy(
+        listener,
+        password,
+        display,
+        default_settings,
+        locked_rx,
+        FilePolicy::default(),
+    )
+    .await
+}
+
+pub async fn run_ws_server_with_file_policy(
+    listener: TcpListener,
+    password: String,
+    display: DisplayHandle,
+    default_settings: StreamSettings,
+    locked_rx: watch::Receiver<bool>,
+    file_policy: FilePolicy,
 ) -> Result<()> {
     let host = std::env::var("CFRD_HOSTNAME")
         .ok()
@@ -69,12 +146,26 @@ pub async fn run_ws_server(
         frames_rx: display.frames_rx,
         input_tx: display.input_tx,
         locked_rx,
+        file_policy,
+        auth_limiter: AuthRateLimiter::default(),
     });
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     loop {
         let (stream, peer) = listener.accept().await.context("TCP accept failed")?;
+        if state.auth_limiter.is_blocked(peer.ip()) {
+            warn!("Blocked rate-limited connection from {peer}");
+            drop(stream);
+            continue;
+        }
+        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+            warn!("Connection limit reached; dropping connection from {peer}");
+            drop(stream);
+            continue;
+        };
         let state = state.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(err) = handle_tcp_connection(stream, peer, state).await {
                 debug!("Connection {peer} closed: {err:#}");
             }
@@ -121,9 +212,21 @@ async fn handle_tcp_connection(
     ws_cfg.max_message_size = Some(MAX_MESSAGE_BYTES);
     ws_cfg.max_frame_size = Some(MAX_MESSAGE_BYTES);
 
-    let ws_stream = tokio_tungstenite::accept_async_with_config(stream, Some(ws_cfg))
-        .await
-        .context("WebSocket handshake failed")?;
+    let ws_stream = tokio_tungstenite::accept_hdr_async_with_config(
+        stream,
+        |req: &Request, resp: Response| -> std::result::Result<Response, ErrorResponse> {
+            // Reject browser-originated cross-origin WebSocket upgrades (CSWSH defense)
+            if req.headers().contains_key("origin") {
+                let mut err_resp = ErrorResponse::new(Some("Browser Origin not allowed".into()));
+                *err_resp.status_mut() = StatusCode::FORBIDDEN;
+                return Err(err_resp);
+            }
+            Ok(resp)
+        },
+        Some(ws_cfg),
+    )
+    .await
+    .context("WebSocket handshake failed")?;
 
     handle_ws_session(ws_stream, peer, state).await
 }
@@ -149,13 +252,11 @@ async fn handle_ws_session(
 ) -> Result<()> {
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
-    // Step 1: Send AuthChallenge
+    // Step 1: Send AuthChallenge (do not leak hostname/backend before authentication)
     let nonce = generate_nonce();
     let challenge = ServerMessage::AuthChallenge {
         protocol_version: PROTOCOL_VERSION,
         nonce,
-        hostname: state.hostname.clone(),
-        display_backend: state.backend_name.clone(),
     };
     ws_tx
         .send(Message::Binary(challenge.to_bytes()?))
@@ -196,6 +297,8 @@ async fn handle_ws_session(
             ok: false,
             width: 0,
             height: 0,
+            hostname: String::new(),
+            display_backend: String::new(),
             message: format!(
                 "Protocol version mismatch (server={}, client={})",
                 PROTOCOL_VERSION, client_proto
@@ -207,18 +310,22 @@ async fn handle_ws_session(
     }
 
     if !verify_auth_response(&state.password, &nonce, &response) {
+        state.auth_limiter.record_failure(peer.ip());
         warn!("Rejected client '{client_name}' ({peer}): invalid password");
         tokio::time::sleep(Duration::from_secs(1)).await;
         let fail = ServerMessage::AuthResult {
             ok: false,
             width: 0,
             height: 0,
+            hostname: String::new(),
+            display_backend: String::new(),
             message: "Password salah / Authentication failed".to_string(),
         };
         let _ = ws_tx.send(Message::Binary(fail.to_bytes()?)).await;
         let _ = ws_tx.close().await;
         return Ok(());
     }
+    state.auth_limiter.record_success(peer.ip());
 
     let (cur_w, cur_h) = state
         .frames_rx
@@ -231,6 +338,8 @@ async fn handle_ws_session(
         ok: true,
         width: cur_w,
         height: cur_h,
+        hostname: state.hostname.clone(),
+        display_backend: state.backend_name.clone(),
         message: format!("Connected to {} ({})", state.hostname, state.backend_name),
     };
     ws_tx.send(Message::Binary(ok_msg.to_bytes()?)).await?;
@@ -319,6 +428,7 @@ async fn handle_ws_session(
     let mut last_known_clipboard: Option<String> = None;
     let mut remote_ctrl_down = false;
     let mut pending_clip_read: Option<Instant> = None;
+    let mut unlock_failures: u32 = 0;
 
     let session_result: Result<()> = loop {
         // Dispatch next encode job immediately if idle, unlocked, FPS interval met, and ACK window open
@@ -448,16 +558,27 @@ async fn handle_ws_session(
                             }
                             Ok(ClientMessage::UnlockSession { os_password }) => {
                                 info!("Client '{client_name}' requested PAM-verified Ubuntu session unlock");
-                                let result_msg = match crate::session::unlock_screen_with_password(&os_password).await {
-                                    Ok(()) => ServerMessage::UnlockResult {
-                                        ok: true,
-                                        message: "Berhasil membuka kunci Ubuntu! Memulihkan layar...".into(),
-                                    },
-                                    Err(err) => {
-                                        tokio::time::sleep(Duration::from_secs(1)).await;
-                                        ServerMessage::UnlockResult {
-                                            ok: false,
-                                            message: format!("{err:#}"),
+                                let result_msg = if unlock_failures >= MAX_UNLOCK_FAILURES_PER_SESSION {
+                                    ServerMessage::UnlockResult {
+                                        ok: false,
+                                        message: "Terlalu banyak percobaan unlock gagal pada sesi ini.".into(),
+                                    }
+                                } else {
+                                    match crate::session::unlock_screen_with_password(&os_password).await {
+                                        Ok(()) => {
+                                            unlock_failures = 0;
+                                            ServerMessage::UnlockResult {
+                                                ok: true,
+                                                message: "Berhasil membuka kunci Ubuntu! Memulihkan layar...".into(),
+                                            }
+                                        }
+                                        Err(err) => {
+                                            unlock_failures += 1;
+                                            tokio::time::sleep(Duration::from_secs(1)).await;
+                                            ServerMessage::UnlockResult {
+                                                ok: false,
+                                                message: format!("{err:#}"),
+                                            }
                                         }
                                     }
                                 };
@@ -480,8 +601,9 @@ async fn handle_ws_session(
                                 }
                             }
                             Ok(ClientMessage::FileList { path }) => {
+                                let policy = state.file_policy.clone();
                                 let res = tokio::task::spawn_blocking(move || {
-                                    crate::files::list_directory(&path)
+                                    crate::files::list_directory(&path, &policy)
                                 })
                                 .await;
                                 if let Ok(msg) = res {
@@ -502,6 +624,7 @@ async fn handle_ws_session(
                                     &dir_path,
                                     &file_name,
                                     total_size,
+                                    &state.file_policy,
                                 );
                                 let _ = aux_tx.send(ack);
                             }
@@ -520,8 +643,9 @@ async fn handle_ws_session(
                             }) => {
                                 info!("Client '{client_name}' downloading '{remote_path}'");
                                 let tx = aux_tx.clone();
+                                let policy = state.file_policy.clone();
                                 tokio::spawn(async move {
-                                    crate::files::stream_download(transfer_id, remote_path, tx).await;
+                                    crate::files::stream_download(transfer_id, remote_path, policy, tx).await;
                                 });
                             }
                             Ok(ClientMessage::AuthResponse { .. }) => {}
@@ -848,23 +972,28 @@ mod tests {
         let display = crate::backend::dummy::start().await.unwrap();
         let (_locked_tx, locked_rx) = watch::channel(false);
 
-        let srv = tokio::spawn(async move {
-            let _ = run_ws_server(
-                listener,
-                "files-pass".into(),
-                display,
-                StreamSettings::default(),
-                locked_rx,
-            )
-            .await;
-        });
-
         let tmp_dir = std::env::temp_dir().join(format!(
             "cfrd-file-test-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let policy = FilePolicy {
+            root: Some(tmp_dir.clone()),
+            disabled: false,
+        };
+        let srv = tokio::spawn(async move {
+            let _ = run_ws_server_with_file_policy(
+                listener,
+                "files-pass".into(),
+                display,
+                StreamSettings::default(),
+                locked_rx,
+                policy,
+            )
+            .await;
+        });
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
             .await

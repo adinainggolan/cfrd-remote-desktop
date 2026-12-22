@@ -4,7 +4,8 @@ use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
-const KEY_DOMAIN_PREFIX: &[u8] = b"cfrd-auth-v1:";
+const KEY_DOMAIN_PREFIX: &[u8] = b"cfrd-auth-v2-pbkdf2:";
+const PBKDF2_ITERATIONS: u32 = 60_000;
 
 /// Generate a cryptographically secure 32-byte random challenge nonce.
 pub fn generate_nonce() -> [u8; 32] {
@@ -33,13 +34,36 @@ pub fn generate_password() -> String {
     out
 }
 
+/// Derive a 32-byte key from the shared password using PBKDF2-HMAC-SHA256.
 fn derive_key(password: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(KEY_DOMAIN_PREFIX);
-    hasher.update(password.as_bytes());
-    let digest = hasher.finalize();
+    // Domain-separated salt: prefix || sha256(prefix || password_len)
+    let mut salt_hasher = Sha256::new();
+    salt_hasher.update(KEY_DOMAIN_PREFIX);
+    salt_hasher.update((password.len() as u64).to_le_bytes());
+    let salt = salt_hasher.finalize();
+
+    // PBKDF2-HMAC-SHA256 (single 32-byte block, block index = 1)
+    let mut prf_init = HmacSha256::new_from_slice(password.as_bytes())
+        .expect("HMAC accepts any key length");
+    let mut u = {
+        let mut mac = prf_init.clone();
+        mac.update(&salt);
+        mac.update(&1u32.to_be_bytes());
+        mac.finalize().into_bytes()
+    };
+    let mut dk = u;
+    for _ in 1..PBKDF2_ITERATIONS {
+        let mut mac = prf_init.clone();
+        mac.update(&u);
+        u = mac.finalize().into_bytes();
+        for (dst, src) in dk.iter_mut().zip(u.iter()) {
+            *dst ^= *src;
+        }
+    }
+    let _ = &mut prf_init;
+
     let mut key = [0u8; 32];
-    key.copy_from_slice(&digest);
+    key.copy_from_slice(&dk);
     key
 }
 

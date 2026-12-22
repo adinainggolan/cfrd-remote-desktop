@@ -10,7 +10,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${ROOT_DIR}/dist/cfrd-server-linux-x86_64"
-LOG="/tmp/cfrd-server.log"
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/cfrd"
+mkdir -p "$LOG_DIR"
+chmod 700 "$LOG_DIR"
+LOG="${LOG_DIR}/server.log"
 
 if [ ! -x "$BIN" ]; then
     echo "ERROR: Binary tidak ditemukan di $BIN" >&2
@@ -51,5 +54,6 @@ setsid -f bash -c '
         sleep 0.3
     fi
 
-    exec "$BIN" "$@" > "$LOG" 2>&1
+    umask 077
+    CFRD_HIDE_PASSWORD_LOG=1 exec "$BIN" "$@" > "$LOG" 2>&1
 ' _ "$OLD_PIDS" "$BIN" "$LOG" "$@" </dev/null >/dev/null 2>&1
