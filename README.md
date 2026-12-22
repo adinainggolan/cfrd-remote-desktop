@@ -1,156 +1,321 @@
-![CFRD v0.3.0 — Cloudflare Remote Desktop](docs/banner.jpg)
+![CFRD — Cloudflare Remote Desktop](docs/banner.jpg)
 
 # CFRD — Cloudflare Remote Desktop (Rust)
 
-[![Support me on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/adinainggolan) [![Support via PayPal](https://img.shields.io/badge/Support%20via-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/prp1402)
+[![Release](https://img.shields.io/github/v/release/adinainggolan/cfrd-remote-desktop?style=for-the-badge&color=22C55E)](https://github.com/adinainggolan/cfrd-remote-desktop/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-3B82F6?style=for-the-badge)](LICENSE)
+[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-F38020?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Support on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/adinainggolan)
+[![Support via PayPal](https://img.shields.io/badge/Support%20via-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/prp1402)
 
-Aplikasi Remote Desktop **Multi-Platform** (Server & Client) berbasis **Rust** yang memanfaatkan **Cloudflare Tunnel** (`cloudflared`) sebagai jalur komunikasi terenkripsi (`wss://`) tanpa perlu port forwarding, IP publik, atau VPN.
+**CFRD** is a fast, lightweight, open-source **cross-platform Remote Desktop suite written in Rust** that tunnels encrypted WebSocket (`wss://`) streams through **Cloudflare Tunnel (`cloudflared`)** — requiring **no port forwarding, no public IP, and no VPN**.
 
-### Server (`cfrd-server` — Perangkat yang Di-Remote)
-- **Ubuntu / Linux** (`dist/cfrd-server-linux-x86_64`): Deteksi otomatis **Wayland** (`xdg-desktop-portal` + PipeWire/GStreamer) dan **X11** (`x11rb` + `XTest`), lock/unlock PAM, clipboard 2-arah, dan transfer file.
-- **Windows** (`dist/cfrd-server-windows-x86_64.exe`): Native Win32 GDI screen capture + render kursor + `SendInput` (mouse/keyboard) + Win32 Clipboard + transfer file.
-- **macOS** (`dist/cfrd-server-macos-universal`): Native Universal (Apple Silicon M1–M4 & Intel) via CoreGraphics + `CGEventPost` + `pbpaste`/`pbcopy` + `caffeinate` (anti-sleep) + transfer file.
-- **Android** (`dist/cfrd-server-android-arm64.apk`, package `com.cfrd.server`): Aplikasi native Android (`MediaProjection` + `AccessibilityService` + Rust OpenH264 JNI + `cloudflared` arm64 bawaan) — mendukung Cloudflare Quick Tunnel, Named Tunnel, atau Wi-Fi/LAN lokal, klik/geser/scroll/ketik, clipboard 2-arah, dan transfer file.
+Both **Server** (host to be controlled) and **Client** (viewer/controller) are supported natively across **Ubuntu / Linux**, **Windows**, **macOS (Apple Silicon M1–M4 & Intel Universal)**, and **Android (`arm64-v8a`)**.
 
-### Client (`cfrd-client` — Perangkat Pengendali)
-- **Windows** (`dist/cfrd-client-windows-x86_64.exe`): GUI native Windows (`eframe`/`egui` + OpenH264 SIMD).
-- **Ubuntu / Linux** (`dist/cfrd-client-linux-x86_64`): GUI native Ubuntu mendukung **Wayland & X11** (single binary portable).
-- **macOS** (`dist/CFRD-macOS-universal.dmg` / `CFRD Remote.app`): GUI native macOS **Universal (Apple Silicon M1–M4 & Intel)** lengkap dengan Retina HiDPI, trackpad pinch-to-zoom, shortcut `⌘C/V/X/Z/A`, clipboard 2-arah, dan drag-and-drop upload file.
-- **Android** (`dist/cfrd-client-android-arm64.apk`, package `com.cfrd.remote`): Aplikasi native Android (`arm64-v8a`, OpenGL ES) dengan mesin gesture touchscreen lengkap:
-  - **Tap 1 jari** → Klik kiri
-  - **Double-tap cepat** → Double-click presisi (koordinat dikunci ke tap pertama)
-  - **Double-tap lalu tahan & geser** → Drag / seleksi teks / geser jendela
-  - **Tahan 1 jari (0,5 detik)** → Klik kanan (dengan indikator cincin animasi)
-  - **Tap 2 jari** → Klik kanan instan
-  - **Cubit 2 jari (Pinch)** → Zoom 100–500%
-  - **Geser 2 jari** → Scroll (atau geser viewport saat sedang zoom)
-  - **Tap 3 jari** → Tampilkan / sembunyikan keyboard virtual
-
-Semua client terhubung langsung ke Cloudflare Tunnel melalui `wss://` — **tidak perlu memasang `cloudflared` di sisi client**.
+> **Zero client tunnel setup:** Only the host/server connects outbound to Cloudflare Tunnel. Clients connect directly over standard HTTPS/WSS (`wss://your-domain/ws`) — no `cloudflared` installation is needed on any client device.
 
 ---
 
-## Arsitektur
+## Table of Contents
 
-```
+- [Architecture](#architecture)
+- [Key Features](#key-features)
+- [Platform Support & Downloads](#platform-support--downloads)
+- [Quick Start — Running the Server](#quick-start--running-the-server)
+- [Cloudflare Tunnel Configuration](#cloudflare-tunnel-configuration)
+- [Server CLI Options & Environment Variables](#server-cli-options--environment-variables)
+- [Running the Client](#running-the-client)
+- [Android Touchscreen & Tablet Keyboard Controls](#android-touchscreen--tablet-keyboard-controls)
+- [Security Model (Protocol v2)](#security-model-protocol-v2)
+- [Building from Source](#building-from-source)
+- [Workspace Structure](#workspace-structure)
+- [Support / Sponsor](#support--sponsor)
+- [License](#license)
+
+---
+
+## Architecture
+
+```text
 [ Windows / Ubuntu / macOS / Android Client ]
-        │  WebSocket + TLS (wss://remote.example.com/ws)
-        │  Auth: HMAC-SHA256 Challenge-Response
-        │  Video: H.264 Video / Delta Tiles (128x128 GPU partial) / MJPEG
-        │  Input: Mouse, Multi-Touch Gesture, Keyboard, Clipboard 2-Arah & File Transfer
+        │  WebSocket over TLS (wss://remote.example.com/ws)
+        │  Auth: Protocol v2 PBKDF2-HMAC-SHA256 (60k iters) Challenge-Response
+        │  Video: H.264 (OpenH264 SIMD) / Delta Tiles (128x128) / MJPEG
+        │  Control: Mouse, Multi-Touch, Keyboard, 2-Way Clipboard & File Transfer
         ▼
 [ Cloudflare Edge Network / Zero Trust Tunnel ]
-        ▲  Outbound Encrypted Tunnel (QUIC/HTTP2)
+        ▲  Outbound Encrypted Tunnel (QUIC / HTTP2)
         │
-[ cloudflared ]
+[ cloudflared ]  (built-in Quick/Named mode or external systemd service)
         │  ws://127.0.0.1:8443/ws
         ▼
-[ Multi-OS Server (cfrd-server / com.cfrd.server) ]
-   ├── Ubuntu  : Wayland Portal + PipeWire / X11 x11rb + XTest
-   ├── Windows : Win32 GDI + SendInput + Win32 Clipboard
-   ├── macOS   : CoreGraphics + CGEventPost + pbpaste/pbcopy
-   └── Android : MediaProjection + AccessibilityService + JNI OpenH264
+[ CFRD Multi-OS Server (cfrd-server / com.cfrd.server) ]
+   ├── Ubuntu  : Wayland (xdg-desktop-portal + PipeWire/GStreamer) & X11 (x11rb + XTest)
+   ├── Windows : Native Win32 GDI Capture + Cursor Overlay + SendInput + Win32 Clipboard
+   ├── macOS   : CoreGraphics + CGEventPost + pbpaste/pbcopy + caffeinate
+   └── Android : MediaProjection + AccessibilityService + Rust OpenH264 JNI + cloudflared
 ```
-
-### Fitur Utama
-- **Multi-Codec Live Switch**: **H.264 Video** (default, hemat bandwidth ~1–4 Mbps via OpenH264 SIMD), **Delta Tiles** (128×128 GPU partial upload, teks tajam), dan **MJPEG**.
-- **Sinkronisasi Clipboard 2-Arah**: copy–paste teks lintas perangkat di semua OS (Ubuntu, Windows, macOS, Android).
-- **Transfer File 2-Arah**: jelajahi folder server untuk **Unduh** file, **Unggah** dari perangkat lokal (termasuk *Drag & Drop* di Windows/Ubuntu/macOS), lengkap dengan progress bar.
-- **Auto-Reconnect & Multi-Profil Server**: simpan beberapa server dan sambung ulang otomatis jika koneksi jaringan terputus sementara.
-- **Remote Lock & Unlock Ubuntu**: mendeteksi otomatis saat layar Ubuntu terkunci dan menyediakan form verifikasi password login Ubuntu (PAM) langsung dari client.
 
 ---
 
-## Cara Menjalankan Server
+## Key Features
 
-### 1. Server Ubuntu
+- **Multi-Codec Live Switching**: Switch codecs on the fly without reconnecting:
+  - **H.264 Video** *(default)* — low bandwidth (~1–4 Mbps via OpenH264 SIMD), smooth motion over Cloudflare Tunnel.
+  - **Delta Tiles (128×128)** — GPU partial texture uploads sending only changed screen blocks; razor-sharp text for coding & office work.
+  - **MJPEG** — classic full-frame fallback mode.
+  - Live controls for **Quality (20–95)**, **Target FPS (5–60)**, and **Resolution Scale (50% / 75% / 100%)**.
+- **Two-Way Clipboard Sync**: Seamless UTF-8 text copy/paste across Ubuntu (Wayland `wl-copy`/`wl-paste`, X11 `xclip`/`xsel`), Windows (Win32 Clipboard), macOS (`pbpaste`/`pbcopy`), and Android (`ClipboardManager`), plus an interactive Clipboard panel on mobile.
+- **Two-Way Chunked File Transfer**: Browse remote host directories, **Download** files, or **Upload** local files (including **Drag & Drop** on desktop) in 256 KiB WebSocket chunks with live progress bars and path-traversal confinement.
+- **Remote Ubuntu Lock & Unlock (PAM)**: Automatically detects GNOME/Wayland screen lock, displays an in-client unlock prompt, authenticates via PAM, and seamlessly resumes PipeWire streaming.
+- **Multi-Profile Server Manager & Auto-Reconnect**: Save multiple remote hosts with per-profile codec/quality presets and automatic exponential reconnect on network blips.
+- **Native Android Client & Server APKs**:
+  - **Client (`com.cfrd.remote`)**: OpenGL ES native app with a full multi-touch gesture engine and full physical Bluetooth/USB tablet keyboard modifier support (`Shift`, `Ctrl`, `Alt`, shifted symbols `? ! @`).
+  - **Server (`com.cfrd.server`)**: Share and control an Android phone/tablet remotely using `MediaProjection` + `AccessibilityService` with statically linked `cloudflared` arm64 bundled inside the APK (plus automatic Wi-Fi/LAN fallback).
+
+---
+
+## Platform Support & Downloads
+
+Pre-built binaries and `SHA256SUMS.txt` are published on the [**GitHub Releases**](https://github.com/adinainggolan/cfrd-remote-desktop/releases/latest) page.
+
+| Platform | Server (Host to Control) | Client (Viewer / Controller) | Native Server Backend |
+|---|---|---|---|
+| **Ubuntu / Linux (`x86_64`)** | `cfrd-server-linux-x86_64` | `cfrd-client-linux-x86_64` | Wayland Portal + PipeWire & X11 (`x11rb` + `XTest`) |
+| **Windows (`x86_64`)** | `cfrd-server-windows-x86_64.exe` | `cfrd-client-windows-x86_64.exe` | Win32 GDI + Cursor + `SendInput` |
+| **macOS Universal (M1–M4 & Intel)** | `cfrd-server-macos-universal` | `CFRD-macOS-universal.dmg` / `.zip` | CoreGraphics + `CGEventPost` + `caffeinate` |
+| **Android (`arm64-v8a`, Android 8.0+)** | `cfrd-server-android-arm64.apk` | `cfrd-client-android-arm64.apk` | `MediaProjection` + `AccessibilityService` + JNI |
+
+> **Version Compatibility Note:** `v0.4.0` uses **Protocol v2** (PBKDF2-HMAC-SHA256). Make sure both Server and Client are running `v0.4.0` or newer.
+
+---
+
+## Quick Start — Running the Server
+
+### 1. Ubuntu / Linux Server
+
 ```bash
-./dist/cfrd-server-linux-x86_64 --password "PasswordRahasia123" --tunnel quick
-```
-Jika Anda sedang me-remote PC Ubuntu ini dan ingin me-restart server dengan aman tanpa terkunci keluar:
-```bash
-./scripts/restart-server-safe.sh --password "PasswordRahasia123"
+chmod +x cfrd-server-linux-x86_64
+
+# Instant public URL via Cloudflare Quick Tunnel (free, no account needed):
+./cfrd-server-linux-x86_64 --password "StrongPassword123!" --tunnel quick
 ```
 
-### 2. Server Windows
-Jalankan di PowerShell / Command Prompt:
+On **Ubuntu Wayland**, approve the desktop Screen Sharing & Remote Control dialog once — CFRD saves the portal restore token automatically for seamless future restarts.
+
+If you are already remoting into the Ubuntu machine and need to restart the server safely without dropping your session before the new binary starts:
+
+```bash
+./scripts/restart-server-safe.sh --password "StrongPassword123!"
+```
+
+### 2. Windows Server
+
+Run in PowerShell or Command Prompt:
+
 ```powershell
-.\cfrd-server-windows-x86_64.exe --password "PasswordRahasia123" --tunnel quick
-```
-Atau dengan Cloudflare Named Tunnel (Zero Trust):
-```powershell
-.\cfrd-server-windows-x86_64.exe --password "PasswordRahasia123" --tunnel named --tunnel-token "<TOKEN>" --public-url "https://remote.example.com"
+# Quick Tunnel (instant trycloudflare.com URL):
+.\cfrd-server-windows-x86_64.exe --password "StrongPassword123!" --tunnel quick
+
+# Named Tunnel (permanent domain via Cloudflare Zero Trust):
+.\cfrd-server-windows-x86_64.exe --password "StrongPassword123!" --tunnel named --tunnel-token "<TOKEN>" --public-url "https://remote.example.com"
 ```
 
-### 3. Server macOS (Apple Silicon & Intel)
+### 3. macOS Server (Apple Silicon M1–M4 & Intel)
+
 ```bash
+xattr -cr ./cfrd-server-macos-universal
 chmod +x ./cfrd-server-macos-universal
-./cfrd-server-macos-universal --password "PasswordRahasia123" --tunnel quick
+./cfrd-server-macos-universal --password "StrongPassword123!" --tunnel quick
 ```
-> Berikan izin **Screen Recording** dan **Accessibility** di *System Settings → Privacy & Security* pada Mac yang ingin di-remote.
 
-### 4. Server Android (`cfrd-server-android-arm64.apk`)
-1. Install `dist/cfrd-server-android-arm64.apk` di HP/Tablet Android (Android 8.0+ / `arm64-v8a`):
+Grant **Screen Recording** and **Accessibility** permissions to your terminal (or binary) in **System Settings → Privacy & Security**.
+
+### 4. Android Server (`cfrd-server-android-arm64.apk`)
+
+1. Install the APK on your Android 8.0+ (`arm64-v8a`) phone or tablet:
    ```bash
-   adb install -r dist/cfrd-server-android-arm64.apk
+   adb install -r cfrd-server-android-arm64.apk
    ```
-2. Buka **CFRD Server**:
-   - Tekan **Aktifkan Kontrol Sentuh (Accessibility)** → aktifkan **CFRD Remote Control** agar client bisa mengklik, menggeser, scroll, dan mengetik di HP tersebut. *(Catatan Android 13+: jika opsi redup/restricted, buka Info Aplikasi CFRD Server → menu ⋮ kanan atas → "Izinkan setelan terbatas / Allow restricted settings".)*
-   - Pilih mode **Cloudflare Quick Tunnel** (otomatis dapat alamat `wss://...trycloudflare.com/ws`), **Named Tunnel**, atau **Wi-Fi / LAN Lokal**.
-   - Tekan **Mulai Server** dan setujui dialog berbagi layar Android (`MediaProjection`).
-3. Salin **Cloudflare URL** (atau **Wi-Fi / LAN URL**) dan **Password** ke aplikasi Client CFRD di Windows/macOS/Ubuntu/Android!
+2. Open **CFRD Server**:
+   - Tap **Activate Touch Control (Accessibility)** and enable **CFRD Remote Control** so remote clients can tap, drag, scroll, navigate, and type.
+     > *Android 13+ note:* If the Accessibility toggle is greyed out for a sideloaded APK, open **App Info → CFRD Server → ⋮ (top-right) → Allow restricted settings**, then return to Accessibility settings.
+   - Choose **Cloudflare Quick Tunnel**, **Cloudflare Named Tunnel (Token)**, or **Local Wi-Fi / LAN**.
+   - Tap **Start Server** and approve the Android Screen Cast (`MediaProjection`) prompt.
+3. Copy the displayed **Cloudflare URL** (`wss://...trycloudflare.com/ws`) or **Wi-Fi / LAN URL** (`ws://<ip>:8443/ws`) and **Password** into any CFRD Client.
+
+**Remote Desktop → Android Server input mapping:**
+- Left click / hold / drag → Tap / Long-press / Swipe drag
+- Mouse scroll wheel → Smooth vertical/horizontal swipe scroll
+- Right click or `Esc` → Android **Back**
+- Middle click or `Super` / `Home` → Android **Home**
+- Mouse Back button or `Alt+Tab` → Android **Recents**
+- Keyboard typing, `Backspace`, `Enter`, `Ctrl+A/C/V/X` → Edits the currently focused Android text field
 
 ---
 
-## Cara Menjalankan Client
+## Cloudflare Tunnel Configuration
 
-- **Windows**: Jalankan `dist/cfrd-client-windows-x86_64.exe`.
-- **Ubuntu**: `chmod +x dist/cfrd-client-linux-x86_64 && ./dist/cfrd-client-linux-x86_64`.
-- **macOS**: Buka `dist/CFRD-macOS-universal.dmg`, seret **`CFRD Remote.app`** ke folder **Applications**. Jika Gatekeeper memblokir saat pertama dibuka:
+### Option A — Quick Tunnel (Zero Configuration)
+
+Pass `--tunnel quick` (requires `cloudflared` in `PATH` on desktop; already bundled on Android Server). CFRD automatically prints a ready-to-use `wss://<random>.trycloudflare.com/ws` URL.
+
+### Option B — Permanent Domain (Cloudflare Zero Trust Named Tunnel)
+
+1. In **Cloudflare Zero Trust Dashboard → Networks → Tunnels**, create a tunnel and copy its **Tunnel Token**.
+2. Add a **Public Hostname** route:
+   - **Subdomain / Domain**: e.g., `remote.example.com`
+   - **Service Type**: `HTTP`
+   - **URL**: `127.0.0.1:8443`
+3. Either run `cloudflared` externally as a system service (and start `cfrd-server` with default `--tunnel none`), **or** let `cfrd-server` manage `cloudflared` directly:
+   ```bash
+   export CF_TUNNEL_TOKEN="eyJhIjoi..."
+   ./cfrd-server-linux-x86_64 \
+     --password "StrongPassword123!" \
+     --tunnel named \
+     --public-url "https://remote.example.com"
+   ```
+4. *(Optional)* Protect the hostname with **Cloudflare Access** using a **Service Token**, then enter `CF-Access-Client-Id` and `CF-Access-Client-Secret` in the CFRD Client login screen.
+
+---
+
+## Server CLI Options & Environment Variables
+
+| CLI Flag | Env Variable | Default | Description |
+|---|---|---|---|
+| `--bind` | `CFRD_BIND` | `127.0.0.1` | Local WebSocket bind address (keep `127.0.0.1` behind Cloudflare Tunnel) |
+| `-p, --port` | `CFRD_PORT` | `8443` | Local TCP port for WebSocket (`/ws`) and health endpoint (`/health`) |
+| `--password` | `CFRD_PASSWORD` | *(auto-generated)* | Shared password required for client authentication |
+| `--tunnel` | `CFRD_TUNNEL` | `none` | Tunnel mode: `none`, `quick`, or `named` |
+| `--tunnel-token` | `CF_TUNNEL_TOKEN` | — | Cloudflare Named Tunnel token (passed to `cloudflared` via `TUNNEL_TOKEN` env) |
+| `--public-url` | `CFRD_PUBLIC_URL` | — | Public HTTPS/WSS hostname displayed in the startup banner |
+| `--cloudflared-bin` | `CLOUDFLARED_BIN` | `cloudflared` | Path to the `cloudflared` executable |
+| `--backend` | `CFRD_BACKEND` | `auto` | Display backend: `auto`, `wayland`, `x11`, `windows`, `macos`, `dummy` |
+| `--codec` | `CFRD_CODEC` | `h264` | Initial codec: `h264`, `delta-tiles`, `mjpeg` |
+| `--quality` | `CFRD_QUALITY` | `68` | Initial quality/bitrate level (`20`–`95`) |
+| `--fps` | `CFRD_FPS` | `60` | Initial maximum frame rate (`5`–`60`) |
+| `--scale` | `CFRD_SCALE` | `100` | Initial resolution scale percentage (`25`–`100`) |
+| `--file-root` | `CFRD_FILE_ROOT` | `$HOME` | Confine file browser & file transfers strictly inside this directory |
+| `--disable-file-transfer` | `CFRD_DISABLE_FILE_TRANSFER` | `false` | Completely disable remote file listing, upload, and download |
+| *(env only)* | `CFRD_HIDE_PASSWORD_LOG` | `false` | Set to `1` to mask the password in startup logs |
+
+---
+
+## Running the Client
+
+- **Windows**: Double-click `cfrd-client-windows-x86_64.exe`, enter your server URL (e.g., `https://remote.example.com` or `wss://remote.example.com/ws`) and password, and click **Connect**.
+- **Ubuntu / Linux**:
   ```bash
-  xattr -cr "/Applications/CFRD Remote.app"
+  chmod +x cfrd-client-linux-x86_64
+  ./cfrd-client-linux-x86_64
   ```
-- **Android**: Install `dist/cfrd-client-android-arm64.apk` (`adb install -r dist/cfrd-client-android-arm64.apk`).
+- **macOS (Apple Silicon & Intel)**:
+  1. Open `CFRD-macOS-universal.dmg` and drag **`CFRD Remote.app`** into **Applications**.
+  2. Because the app is *ad-hoc* signed, clear macOS Gatekeeper quarantine once in Terminal:
+     ```bash
+     xattr -cr "/Applications/CFRD Remote.app"
+     ```
+  3. Supports Retina HiDPI, trackpad pinch-to-zoom, automatic `⌘C/V/X/Z/A` → `Ctrl+...` mapping, two-way `NSPasteboard` clipboard sync, and drag-and-drop file uploads.
+- **Android (`cfrd-client-android-arm64.apk`)**:
+  ```bash
+  adb install -r cfrd-client-android-arm64.apk
+  ```
 
 ---
 
-## Cara Build dari Source
+## Android Touchscreen & Tablet Keyboard Controls
+
+### Multi-Touch Gesture Engine
+
+| Gesture | Action |
+|---|---|
+| **1-finger tap** | Left click |
+| **1-finger double-tap** | Snapped double-click (locks coordinates to tap 1 within 36 px for reliable icon/file opening) |
+| **1-finger double-tap & drag** | Left-button drag (select text / drag windows even in Pan mode) |
+| **1-finger long-press (0.45 s)** | Right click (with animated circular charging indicator) |
+| **2-finger quick tap** | Instant right click at midpoint |
+| **2-finger pinch** | Smooth zoom (`100%`–`500%`) anchored to pinch midpoint |
+| **2-finger drag** | Pan viewport when zoomed in, or scroll remote page at `100%` zoom |
+| **3-finger quick tap** | Toggle on-screen Quick-Type keyboard bar |
+
+### Physical Tablet Keyboards & Virtual Keyboards
+- Full native tracking of physical **Shift**, **Ctrl**, and **Alt** keys (left & right) on Bluetooth/USB/dock tablet keyboards — `Shift + /` (`?`), `Shift + 1` (`!`), `Shift + Arrows`, `Ctrl+C`, `Ctrl+V`, `Ctrl+X`, `Ctrl+Z`, `Ctrl+A`, and `Alt+Tab` work directly.
+- Shifted symbols (`? ! @ # $ % ^ & * ( ) _ + { } | : " ~ < >`) work seamlessly from both hardware keyboards and Android soft keyboards (Gboard / Samsung Keyboard).
+- Bottom Touch Bar includes sticky **`Ctrl`**, **`Shift`**, and **`Alt`** modifier toggles plus quick keys (`Esc`, `Tab`, `Enter`, `Bksp`, `Super`, arrow keys, and common shortcuts).
+
+---
+
+## Security Model (Protocol v2)
+
+- **Key Derivation & Authentication**: Password-derived keys use **PBKDF2-HMAC-SHA256 (60,000 iterations)** with domain separation; sessions authenticate via a 32-byte random nonce **HMAC-SHA256 challenge-response** (the plaintext password is never transmitted over the wire).
+- **Transport Encryption**: End-to-end TLS (`wss://`) through Cloudflare Edge / Zero Trust Tunnel, with optional **Cloudflare Access Service Token** headers.
+- **Brute-Force & DoS Protection**:
+  - Per-IP authentication rate limiter (5 failed attempts within 60 s triggers a 60 s block).
+  - Per-session unlock attempt limit (5 failed PAM unlocks).
+  - Concurrent TCP connection cap (`32` connections) and 16 MiB maximum WebSocket frame limit.
+- **File Transfer Sandboxing**: Remote file browsing, upload, and download are confined to `--file-root` (defaulting to `$HOME`) with canonicalized symlink/path-traversal protection, client-side download filename sanitization, or complete opt-out via `--disable-file-transfer`.
+- **Operational Hygiene**: Named tunnel tokens are passed via `TUNNEL_TOKEN` environment variables (never exposed in command-line process listings), `restart-server-safe.sh` enforces `umask 077` + `chmod 700` logs + `CFRD_HIDE_PASSWORD_LOG=1`, and both Android APKs disable cloud backup (`android:allowBackup="false"`).
+
+---
+
+## Building from Source
+
+### Prerequisites
+- **Rust** (stable toolchain via [rustup.rs](https://rustup.rs))
+- **NASM** (recommended on Linux/macOS x86_64 for OpenH264 SIMD assembly)
+- **Android builds**: Android SDK Platform 34, Build-Tools 34, NDK r26, JDK 17+, and `rustup target add aarch64-linux-android`
+
+### Build Commands
 
 ```bash
-# 1. Server & Client Ubuntu
+# Run all workspace unit & E2E tests
+cargo test --workspace
+
+# 1. Ubuntu Server & Client
 ./scripts/build-ubuntu.sh
 ./scripts/build-client-ubuntu.sh
 
-# 2. Cross-compile Server & Client Windows dari Ubuntu
+# 2. Cross-compile Windows Server & Client from Ubuntu (uses Zig/MinGW)
 ./scripts/build-server-windows.sh
 ./scripts/build-windows.sh
 
-# 3. Client & Server Android APK dari Ubuntu
+# 3. Android Client APK & Android Server APK (signed arm64-v8a, no Gradle needed)
 ./scripts/build-android.sh
 ./scripts/build-android-server.sh
 
-# 4. Client & Server macOS Universal (dijalankan di Mac atau otomatis via GitHub Actions)
+# 4. macOS Universal Client (.app/.dmg/.zip) & Server (run on macOS or GitHub Actions)
 ./scripts/build-macos.sh universal
 ```
 
-## Struktur Workspace
-
-- [`crates/cfrd-protocol`](crates/cfrd-protocol): Protokol biner WebSocket, autentikasi HMAC-SHA256, clipboard, transfer file, dan pemetaan input lintas-platform.
-- [`crates/cfrd-server`](crates/cfrd-server): Library & biner Server lintas-OS (**Ubuntu** Wayland/X11, **Windows** Win32 GDI/SendInput, **macOS** CoreGraphics/CGEventPost, encoder H.264/DeltaTiles/MJPEG, PAM lock/unlock, clipboard & file server).
-- [`crates/cfrd-android-server`](crates/cfrd-android-server): Native Rust JNI library (`cdylib`) yang menghubungkan Android `MediaProjection` + `AccessibilityService` ke engine `cfrd-server`.
-- [`crates/cfrd-client`](crates/cfrd-client): Library + aplikasi desktop GUI untuk **Windows**, **Ubuntu**, dan **macOS** (`eframe`/`egui`, OpenH264, `zune-jpeg`, `arboard`, transfer file, multi-profil).
-- [`crates/cfrd-android`](crates/cfrd-android): Entrypoint native Android Client (`NativeActivity`, `cdylib`) untuk **Android arm64-v8a**.
-- [`android/`](android): Manifest & resource untuk APK **CFRD Client** (`com.cfrd.remote`).
-- [`android-server/`](android-server): Manifest, Accessibility config, dan sumber Java untuk APK **CFRD Server** (`com.cfrd.server`).
-- [`macos/`](macos): `Info.plist` & ikon 512×512 untuk paket `CFRD Remote.app` & `.dmg`.
+All platforms are also built and published automatically on every `v*` git tag via [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
 ---
 
-## ☕ Support / Donasi
+## Workspace Structure
 
-Jika **CFRD** membantu pekerjaan atau proyek Anda, Anda bisa mendukung pengembangan selanjutnya lewat **Ko-fi** atau **PayPal**:
+- [`crates/cfrd-protocol`](crates/cfrd-protocol) — Binary WebSocket protocol, Protocol v2 PBKDF2 + HMAC-SHA256 authentication, clipboard/file messages, and cross-platform input keycode mappings.
+- [`crates/cfrd-server`](crates/cfrd-server) — Multi-OS server library & CLI binary (Ubuntu Wayland/X11, Windows Win32, macOS CoreGraphics, OpenH264/DeltaTiles/MJPEG encoder, PAM lock/unlock, clipboard, confined file server, `cloudflared` manager).
+- [`crates/cfrd-client`](crates/cfrd-client) — Cross-platform GUI library & desktop binary for Windows, Ubuntu, and macOS (`eframe`/`egui`, OpenH264, `zune-jpeg`, multi-touch gesture engine, clipboard sync, file manager, multi-profile config).
+- [`crates/cfrd-android`](crates/cfrd-android) — Android Client native entrypoint (`NativeActivity`, `cdylib`) wrapping `cfrd-client` + patched `egui-winit` for hardware tablet keyboard modifiers.
+- [`crates/cfrd-android-server`](crates/cfrd-android-server) — Android Server Rust JNI library (`cdylib`) bridging Android `MediaProjection` + `AccessibilityService` to `cfrd-server`.
+- [`android/`](android) — Manifest & launcher icon for the **CFRD Client** APK (`com.cfrd.remote`).
+- [`android-server/`](android-server) — Manifest, Accessibility service config, and pure Android SDK Java sources for the **CFRD Server** APK (`com.cfrd.server`).
+- [`macos/`](macos) — `Info.plist` & app icon assets for `CFRD Remote.app` and `.dmg`.
+- [`scripts/`](scripts) — Reproducible build & safe-restart scripts for all platforms.
 
-[![Support me on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/adinainggolan) [![Support via PayPal](https://img.shields.io/badge/Support%20via-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/prp1402)
+---
 
-- Ko-fi: https://ko-fi.com/adinainggolan
-- PayPal: https://paypal.me/prp1402
+## Support / Sponsor
+
+If **CFRD** saves you time or helps your workflow, consider supporting future development:
+
+[![Support on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/adinainggolan) [![Support via PayPal](https://img.shields.io/badge/Support%20via-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/prp1402)
+
+- **Ko-fi**: https://ko-fi.com/adinainggolan
+- **PayPal**: https://paypal.me/prp1402
+
+---
+
+## License
+
+Licensed under the **MIT License**.
