@@ -10,11 +10,11 @@
 [![Support on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/adinainggolan)
 [![Support via PayPal](https://img.shields.io/badge/Support%20via-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/prp1402)
 
-**CFRD** is a fast, lightweight, open-source **cross-platform Remote Desktop suite written in Rust** that tunnels encrypted WebSocket (`wss://`) streams through **Cloudflare Tunnel (`cloudflared`)** — requiring **no port forwarding, no public IP, and no VPN**.
+**CFRD** is a fast, lightweight, open-source **cross-platform Remote Desktop suite written in Rust** supporting **Cloudflare Tunnel (`cloudflared`)** and **Tailscale WireGuard P2P Mesh** — requiring **no port forwarding and no public IP**.
 
 Both **Server** (host to be controlled) and **Client** (viewer/controller) are supported natively across **Ubuntu / Linux**, **Windows**, **macOS (Apple Silicon M1–M4 & Intel Universal)**, and **Android (`arm64-v8a`)**.
 
-> **Zero client tunnel setup:** Only the host/server connects outbound to Cloudflare Tunnel. Clients connect directly over standard HTTPS/WSS (`wss://your-domain/ws`) — no `cloudflared` installation is needed on any client device.
+> **Flexible Transport:** Use **Cloudflare Tunnel (`wss://`)** for zero-install client access from anywhere, or **Tailscale (`--tunnel tailscale`)** for direct encrypted WireGuard P2P streaming with minimal latency and 1-click peer discovery.
 
 ---
 
@@ -45,11 +45,11 @@ Both **Server** (host to be controlled) and **Client** (viewer/controller) are s
         │  Video: H.264 (OpenH264 SIMD) / Delta Tiles (128x128) / MJPEG
         │  Control: Mouse, Multi-Touch, Keyboard, 2-Way Clipboard & File Transfer
         ▼
-[ Cloudflare Edge Network / Zero Trust Tunnel ]
-        ▲  Outbound Encrypted Tunnel (QUIC / HTTP2)
+[ Cloudflare Tunnel (WSS)  OR  Tailscale WireGuard Mesh (Direct P2P / Serve) ]
+        ▲  Encrypted Outbound Tunnel (QUIC/HTTP2) or Direct P2P WireGuard
         │
-[ cloudflared ]  (built-in Quick/Named mode or external systemd service)
-        │  ws://127.0.0.1:8443/ws
+[ cloudflared / tailscale ]
+        │  ws://127.0.0.1:8443/ws  or  ws://<100.x.y.z>:8443/ws
         ▼
 [ CFRD Multi-OS Server (cfrd-server / com.cfrd.server) ]
    ├── Ubuntu  : Wayland (xdg-desktop-portal + PipeWire/GStreamer) & X11 (x11rb + XTest)
@@ -62,6 +62,10 @@ Both **Server** (host to be controlled) and **Client** (viewer/controller) are s
 
 ## Key Features
 
+- **Dual Transport — Cloudflare Tunnel & Tailscale Mesh**:
+  - **Cloudflare Tunnel (`--tunnel quick` / `named`)**: Zero client-side setup, works through any corporate firewall via `wss://`.
+  - **Tailscale Direct P2P (`--tunnel tailscale`)**: Binds directly to the host's Tailscale IPv4 (`100.64.0.0/10`, zero LAN exposure) for ultra-low-latency direct WireGuard streaming — or pass `--tailscale-serve` for automatic `wss://<machine>.ts.net/ws` TLS inside your tailnet.
+  - **1-Click Tailscale Peer Discovery**: Client login screen switches cleanly between Cloudflare & Tailscale modes and auto-lists online peers from `tailscale status --json` (1 click fills the URL!).
 - **Multi-Codec Live Switching**: Switch codecs on the fly without reconnecting:
   - **H.264 Video** *(default)* — low bandwidth (~1–4 Mbps via OpenH264 SIMD), smooth motion over Cloudflare Tunnel.
   - **Delta Tiles (128×128)** — GPU partial texture uploads sending only changed screen blocks; razor-sharp text for coding & office work.
@@ -179,6 +183,19 @@ Pass `--tunnel quick` (requires `cloudflared` in `PATH` on desktop; already bund
    ```
 4. *(Optional)* Protect the hostname with **Cloudflare Access** using a **Service Token**, then enter `CF-Access-Client-Id` and `CF-Access-Client-Secret` in the CFRD Client login screen.
 
+### Option C — Tailscale WireGuard Mesh (Direct P2P or HTTPS Serve)
+
+1. Install and sign in to [Tailscale](https://tailscale.com/download) on both the Server and Client devices.
+2. Start the CFRD Server in Tailscale mode:
+   ```bash
+   # Direct P2P over WireGuard (lowest latency, binds exclusively to 100.x.y.z):
+   ./cfrd-server-linux-x86_64 --password "StrongPassword123!" --tunnel tailscale
+
+   # Or with automatic TLS inside your tailnet via Tailscale Serve (wss://<machine>.ts.net/ws):
+   ./cfrd-server-linux-x86_64 --password "StrongPassword123!" --tunnel tailscale --tailscale-serve
+   ```
+3. On any CFRD Client, select **Tailscale (Direct P2P)**, click **Refresh Peer** (on desktop) to pick your host in 1 click, or type its `100.x.y.z` / `hostname.ts.net` address directly (also works on Android with the Tailscale VPN app!).
+
 ---
 
 ## Server CLI Options & Environment Variables
@@ -188,10 +205,12 @@ Pass `--tunnel quick` (requires `cloudflared` in `PATH` on desktop; already bund
 | `--bind` | `CFRD_BIND` | `127.0.0.1` | Local WebSocket bind address (keep `127.0.0.1` behind Cloudflare Tunnel) |
 | `-p, --port` | `CFRD_PORT` | `8443` | Local TCP port for WebSocket (`/ws`) and health endpoint (`/health`) |
 | `--password` | `CFRD_PASSWORD` | *(auto-generated)* | Shared password required for client authentication |
-| `--tunnel` | `CFRD_TUNNEL` | `none` | Tunnel mode: `none`, `quick`, or `named` |
+| `--tunnel` | `CFRD_TUNNEL` | `none` | Transport mode: `none`, `quick`, `named`, or `tailscale` |
 | `--tunnel-token` | `CF_TUNNEL_TOKEN` | — | Cloudflare Named Tunnel token (passed to `cloudflared` via `TUNNEL_TOKEN` env) |
 | `--public-url` | `CFRD_PUBLIC_URL` | — | Public HTTPS/WSS hostname displayed in the startup banner |
 | `--cloudflared-bin` | `CLOUDFLARED_BIN` | `cloudflared` | Path to the `cloudflared` executable |
+| `--tailscale-bin` | `TAILSCALE_BIN` | `tailscale` | Path to the `tailscale` CLI executable (used with `--tunnel tailscale`) |
+| `--tailscale-serve` | `CFRD_TAILSCALE_SERVE` | `false` | Expose via `tailscale serve` HTTPS/WSS (`wss://<host>.ts.net/ws`) instead of direct P2P |
 | `--backend` | `CFRD_BACKEND` | `auto` | Display backend: `auto`, `wayland`, `x11`, `windows`, `macos`, `dummy` |
 | `--codec` | `CFRD_CODEC` | `h264` | Initial codec: `h264`, `delta-tiles`, `mjpeg` |
 | `--quality` | `CFRD_QUALITY` | `68` | Initial quality/bitrate level (`20`–`95`) |

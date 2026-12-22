@@ -10,11 +10,11 @@
 [![Support on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/adinainggolan)
 [![Support via PayPal](https://img.shields.io/badge/Support%20via-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/prp1402)
 
-**CFRD** adalah aplikasi **Remote Desktop lintas platform** yang cepat, ringan, dan open-source berbasis **Rust** dengan memanfaatkan **Cloudflare Tunnel (`cloudflared`)** sebagai jalur komunikasi WebSocket terenkripsi (`wss://`) — **tanpa perlu port forwarding, tanpa IP publik, dan tanpa VPN**.
+**CFRD** adalah aplikasi **Remote Desktop lintas platform** yang cepat, ringan, dan open-source berbasis **Rust** dengan dukungan **Cloudflare Tunnel (`cloudflared`)** dan **Tailscale WireGuard P2P Mesh** — **tanpa perlu port forwarding dan tanpa IP publik**.
 
 Baik **Server** (perangkat yang di-remote) maupun **Client** (perangkat pengendali) sudah mendukung secara native **Ubuntu / Linux**, **Windows**, **macOS (Universal Apple Silicon M1–M4 & Intel)**, dan **Android (`arm64-v8a`)**.
 
-> **Tanpa setup tunnel di sisi client:** Hanya perangkat Server/host yang membuka koneksi keluar ke Cloudflare Tunnel. Client cukup terhubung langsung lewat HTTPS/WSS (`wss://domain-anda/ws`) — **tidak perlu memasang `cloudflared` di sisi client**.
+> **Dua Pilihan Transport Fleksibel:** Gunakan **Cloudflare Tunnel (`wss://`)** agar client bisa terhubung dari mana saja tanpa instalasi tambahan, atau **Tailscale (`--tunnel tailscale`)** untuk koneksi P2P WireGuard langsung berlatensi rendah lengkap dengan daftar peer otomatis 1-klik.
 
 ---
 
@@ -45,11 +45,11 @@ Baik **Server** (perangkat yang di-remote) maupun **Client** (perangkat pengenda
         │  Video: H.264 (OpenH264 SIMD) / Delta Tiles (128x128) / MJPEG
         │  Kontrol: Mouse, Multi-Touch, Keyboard, Clipboard 2-Arah & Transfer File
         ▼
-[ Cloudflare Edge Network / Zero Trust Tunnel ]
-        ▲  Tunnel Terenkripsi Keluar (QUIC / HTTP2)
+[ Cloudflare Tunnel (WSS)  ATAU  Tailscale WireGuard Mesh (P2P / Serve) ]
+        ▲  Tunnel Terenkripsi Keluar (QUIC/HTTP2) atau P2P WireGuard Langsung
         │
-[ cloudflared ]  (mode Quick/Named bawaan atau layanan systemd terpisah)
-        │  ws://127.0.0.1:8443/ws
+[ cloudflared / tailscale ]
+        │  ws://127.0.0.1:8443/ws  atau  ws://<100.x.y.z>:8443/ws
         ▼
 [ Server Multi-OS CFRD (cfrd-server / com.cfrd.server) ]
    ├── Ubuntu  : Wayland (xdg-desktop-portal + PipeWire/GStreamer) & X11 (x11rb + XTest)
@@ -62,6 +62,10 @@ Baik **Server** (perangkat yang di-remote) maupun **Client** (perangkat pengenda
 
 ## Fitur Utama
 
+- **Dua Jalur Koneksi — Cloudflare Tunnel & Tailscale Mesh**:
+  - **Cloudflare Tunnel (`--tunnel quick` / `named`)**: Tanpa setup tambahan di sisi client, tembus firewall lewat `wss://`.
+  - **Tailscale Direct P2P (`--tunnel tailscale`)**: Bind eksklusif ke IPv4 Tailscale host (`100.64.0.0/10`, tidak terekspos ke LAN) untuk streaming P2P WireGuard ultra-cepat — atau tambahkan `--tailscale-serve` untuk alamat TLS `wss://<mesin>.ts.net/ws`.
+  - **Pemilih Peer Tailscale 1-Klik**: Layar login client menyediakan pilihan Cloudflare / Tailscale dan otomatis mendeteksi daftar perangkat online dari `tailscale status --json`.
 - **Ganti Codec Secara Live (Multi-Codec)**: Ubah codec kapan saja tanpa memutus koneksi:
   - **H.264 Video** *(default)* — sangat hemat bandwidth (~1–4 Mbps via OpenH264 SIMD), gerakan mulus melewati Cloudflare Tunnel.
   - **Delta Tiles (128×128)** — pembaruan parsial GPU yang hanya mengirim blok layar yang berubah; teks sangat tajam untuk coding dan kerja kantor.
@@ -179,6 +183,19 @@ Cukup tambahkan `--tunnel quick` (butuh `cloudflared` terpasang di `PATH` untuk 
    ```
 4. *(Opsional)* Tambahkan lapisan keamanan **Cloudflare Access** dengan **Service Token**, lalu isi `CF-Access-Client-Id` dan `CF-Access-Client-Secret` di menu login Client CFRD.
 
+### Opsi C — Tailscale WireGuard Mesh (Direct P2P atau HTTPS Serve)
+
+1. Pasang dan login [Tailscale](https://tailscale.com/download) di perangkat Server dan Client Anda.
+2. Jalankan Server CFRD dalam mode Tailscale:
+   ```bash
+   # Direct P2P lewat WireGuard (latensi paling rendah, bind khusus ke 100.x.y.z):
+   ./cfrd-server-linux-x86_64 --password "PasswordKuat123!" --tunnel tailscale
+
+   # Atau dengan TLS otomatis di dalam tailnet via Tailscale Serve (wss://<mesin>.ts.net/ws):
+   ./cfrd-server-linux-x86_64 --password "PasswordKuat123!" --tunnel tailscale --tailscale-serve
+   ```
+3. Di aplikasi Client CFRD, pilih jalur **Tailscale (Direct P2P)**, klik **Refresh Peer** (di desktop) untuk memilih perangkat dengan 1 klik, atau ketik langsung alamat `100.x.y.z` / `hostname.ts.net` (juga jalan di Android bersama aplikasi Tailscale VPN!).
+
 ---
 
 ## Opsi CLI & Variabel Environment Server
@@ -188,10 +205,12 @@ Cukup tambahkan `--tunnel quick` (butuh `cloudflared` terpasang di `PATH` untuk 
 | `--bind` | `CFRD_BIND` | `127.0.0.1` | Alamat bind WebSocket lokal (biarkan `127.0.0.1` saat memakai Cloudflare Tunnel) |
 | `-p, --port` | `CFRD_PORT` | `8443` | Port TCP lokal untuk WebSocket (`/ws`) dan health check (`/health`) |
 | `--password` | `CFRD_PASSWORD` | *(acak otomatis)* | Password autentikasi client |
-| `--tunnel` | `CFRD_TUNNEL` | `none` | Mode tunnel: `none`, `quick`, atau `named` |
+| `--tunnel` | `CFRD_TUNNEL` | `none` | Mode transport: `none`, `quick`, `named`, atau `tailscale` |
 | `--tunnel-token` | `CF_TUNNEL_TOKEN` | — | Token Cloudflare Named Tunnel (diteruskan ke `cloudflared` via env `TUNNEL_TOKEN`) |
 | `--public-url` | `CFRD_PUBLIC_URL` | — | Domain publik HTTPS/WSS untuk ditampilkan pada banner server |
 | `--cloudflared-bin` | `CLOUDFLARED_BIN` | `cloudflared` | Lokasi biner `cloudflared` |
+| `--tailscale-bin` | `TAILSCALE_BIN` | `tailscale` | Lokasi CLI `tailscale` (digunakan saat `--tunnel tailscale`) |
+| `--tailscale-serve` | `CFRD_TAILSCALE_SERVE` | `false` | Ekspos lewat `tailscale serve` HTTPS/WSS (`wss://<host>.ts.net/ws`) |
 | `--backend` | `CFRD_BACKEND` | `auto` | Backend layar: `auto`, `wayland`, `x11`, `windows`, `macos`, `dummy` |
 | `--codec` | `CFRD_CODEC` | `h264` | Codec awal: `h264`, `delta-tiles`, `mjpeg` |
 | `--quality` | `CFRD_QUALITY` | `68` | Kualitas/bitrate awal (`20`–`95`) |
