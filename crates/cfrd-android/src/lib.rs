@@ -67,6 +67,31 @@ fn open_url_android(app: &AndroidApp, url: &str) {
     std::mem::forget(activity);
 }
 
+fn set_immersive_fullscreen_android(app: &AndroidApp, enable: bool) {
+    let vm_ptr = app.vm_as_ptr() as *mut jni::sys::JavaVM;
+    let act_ptr = app.activity_as_ptr() as jni::sys::jobject;
+    if vm_ptr.is_null() || act_ptr.is_null() {
+        return;
+    }
+    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(vm_ptr) }) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let activity = unsafe { jni::objects::JObject::from_raw(act_ptr) };
+    let res = env.call_method(
+        &activity,
+        "setImmersiveFullscreen",
+        "(Z)V",
+        &[jni::objects::JValue::Bool(if enable { 1 } else { 0 })],
+    );
+    if res.is_err() {
+        let _ = env.exception_clear();
+    }
+    std::mem::forget(activity);
+}
+
 #[no_mangle]
 pub fn android_main(app: AndroidApp) {
     android_logger::init_once(
@@ -119,6 +144,7 @@ pub fn android_main(app: AndroidApp) {
             } else {
                 fs_app.set_window_flags(WindowManagerFlags::empty(), WindowManagerFlags::FULLSCREEN);
             }
+            set_immersive_fullscreen_android(&fs_app, enable);
         })),
         open_url: Some(Box::new(move |url| {
             open_url_android(&url_app, url);

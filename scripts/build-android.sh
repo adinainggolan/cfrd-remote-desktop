@@ -44,11 +44,23 @@ if [ ! -f "$SO_PATH" ]; then
     exit 1
 fi
 
-echo "[2/4] Preparing APK resources & native libraries..."
+echo "[2/4] Compiling CfrdNativeActivity & preparing APK resources..."
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-mkdir -p "$WORK_DIR/apk_root/lib/arm64-v8a"
+mkdir -p "$WORK_DIR/classes" "$WORK_DIR/apk_root/lib/arm64-v8a"
+"$JAVA_HOME/bin/javac" \
+    --release 8 \
+    -classpath "$PLATFORM_JAR" \
+    -d "$WORK_DIR/classes" \
+    android/src/com/cfrd/remote/CfrdNativeActivity.java
+
+"$BUILD_TOOLS_DIR/d8" \
+    --min-api 26 \
+    --lib "$PLATFORM_JAR" \
+    --output "$WORK_DIR/apk_root" \
+    $(find "$WORK_DIR/classes" -name '*.class')
+
 cp "$SO_PATH" "$WORK_DIR/apk_root/lib/arm64-v8a/libcfrd_android.so"
 
 # Bundle libc++_shared.so if libcfrd_android.so links against it dynamically
@@ -70,7 +82,7 @@ fi
 
 (
     cd "$WORK_DIR/apk_root"
-    zip -q -0 -r "$WORK_DIR/unaligned.apk" lib
+    zip -q -0 -r "$WORK_DIR/unaligned.apk" lib classes.dex
 )
 
 echo "[3/4] Aligning & signing APK..."

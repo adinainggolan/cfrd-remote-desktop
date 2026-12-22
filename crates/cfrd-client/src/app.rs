@@ -151,9 +151,11 @@ pub struct CfrdApp {
     tailscale_use_serve_https: bool,
     tailscale_initial_queried: bool,
 
-    // Unified hideable HUD, toast notification & dynamic viewport resolution
+    // Unified hideable HUD, toast notification, draggable D-Pad & dynamic viewport resolution
     hud_hidden: bool,
     hud_toast: Option<(String, Instant)>,
+    dpad_pos: Option<egui::Pos2>,
+    dpad_dragging: bool,
     last_sent_viewport: Option<(u32, u32)>,
     pending_viewport: Option<((u32, u32), Instant)>,
 
@@ -267,6 +269,8 @@ impl CfrdApp {
             tailscale_initial_queried: false,
             hud_hidden: false,
             hud_toast: None,
+            dpad_pos: None,
+            dpad_dragging: false,
             last_sent_viewport: None,
             pending_viewport: None,
             update_state: Arc::new(Mutex::new(UpdateCheckState::Idle)),
@@ -756,13 +760,13 @@ impl CfrdApp {
 
     fn set_fullscreen(&mut self, ctx: &egui::Context, enable: bool) {
         self.fullscreen = enable;
+        self.last_sent_viewport = None;
         #[cfg(not(target_os = "android"))]
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enable));
-        #[cfg(target_os = "android")]
-        let _ = ctx;
         if let Some(cb) = &self.hooks.set_fullscreen {
             cb(enable);
         }
+        ctx.request_repaint();
     }
 
     fn toggle_hud_hidden(&mut self, ctx: &egui::Context) {
@@ -830,49 +834,136 @@ impl CfrdApp {
 
     fn render_bottom_right_dpad(&mut self, ctx: &egui::Context) -> Option<egui::Rect> {
         let lang = self.profile.language;
+        let screen = ctx.screen_rect();
+        let (top_inset, bottom_inset) = if cfg!(target_os = "android") && !self.fullscreen {
+            let ppp = ctx.pixels_per_point().max(0.5);
+            self.hooks
+                .get_safe_insets
+                .as_ref()
+                .map(|f| {
+                    let ins = f();
+                    (
+                        (ins[1] / ppp).clamp(0.0, 96.0),
+                        (ins[3] / ppp).clamp(0.0, 96.0),
+                    )
+                })
+                .unwrap_or((0.0, 0.0))
+        } else {
+            (0.0, 0.0)
+        };
+
+        // Compact D-Pad footprint (~91x102 dp including subtle top drag pill)
+        const DPAD_W: f32 = 92.0;
+        const DPAD_H: f32 = 104.0;
+        let min_x = screen.min.x + 6.0;
+        let min_y = screen.min.y + top_inset + 42.0;
+        let max_x = (screen.max.x - DPAD_W - 6.0).max(min_x);
+        let max_y = (screen.max.y - DPAD_H - bottom_inset - 8.0).max(min_y);
+
+        let default_pos = egui::pos2(max_x - 4.0, max_y - 2.0);
+        let cur_pos = self.dpad_pos.unwrap_or(default_pos);
+        let clamped_pos = egui::pos2(cur_pos.x.clamp(min_x, max_x), cur_pos.y.clamp(min_y, max_y));
+        if self.dpad_pos.is_some() {
+            self.dpad_pos = Some(clamped_pos);
+        }
+
+        let mut drag_delta = egui::Vec2::ZERO;
+        let mut is_dragging = false;
+        let mut reset_pos = false;
+
         let area_resp = egui::Area::new(egui::Id::new("cfrd_dpad_overlay"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -14.0))
+            .fixed_pos(clamped_pos)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgba_unmultiplied(18, 24, 36, 195))
+                    .fill(egui::Color32::from_rgba_unmultiplied(15, 20, 32, 82))
                     .stroke(egui::Stroke::new(
                         1.0_f32,
-                        egui::Color32::from_rgba_unmultiplied(90, 145, 215, 110),
+                        egui::Color32::from_rgba_unmultiplied(100, 160, 230, 58),
                     ))
-                    .rounding(egui::Rounding::same(16.0))
-                    .inner_margin(egui::Margin::same(6.0))
+                    .rounding(egui::Rounding::same(11.0))
+                    .inner_margin(egui::Margin::same(4.0))
                     .show(ui, |ui| {
-                        let btn_size = egui::vec2(36.0, 36.0);
-                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        let btn_size = egui::vec2(26.0, 26.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(2.5, 2.5);
 
-                        let draw_dir_btn = |ui: &mut egui::Ui, dir: i8, tooltip: &str| -> bool {
+                        // Top subtle drag handle pill (drag to move D-Pad; double-tap to reset to corner)
+                        let handle_w = btn_size.x * 3.0 + 5.0;
+                        let (h_rect, h_resp) = ui.allocate_exact_size(
+                            egui::vec2(handle_w, 10.0),
+                            egui::Sense::click_and_drag(),
+                        );
+                        if h_resp.dragged() {
+                            drag_delta += h_resp.drag_delta();
+                            is_dragging = true;
+                        }
+                        if h_resp.double_clicked() {
+                            reset_pos = true;
+                        }
+                        let pill_w = 24.0_f32;
+                        let pill_rect = egui::Rect::from_center_size(
+                            h_rect.center(),
+                            egui::vec2(pill_w, 3.0),
+                        );
+                        let pill_color = if h_resp.dragged() || h_resp.hovered() {
+                            egui::Color32::from_rgba_unmultiplied(56, 189, 248, 190)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(203, 213, 225, 115)
+                        };
+                        ui.painter()
+                            .rect_filled(pill_rect, egui::Rounding::same(2.0), pill_color);
+                        h_resp.on_hover_text(lang.tr(
+                            "Geser untuk memindahkan D-Pad (ketuk 2x untuk reset posisi)",
+                            "Drag to move D-Pad (double-tap to reset position)",
+                            "拖动可移动方向键（双击重置位置）",
+                        ));
+
+                        let draw_corner_drag = |ui: &mut egui::Ui,
+                                                drag_delta: &mut egui::Vec2,
+                                                is_dragging: &mut bool| {
+                            let (_, r) = ui.allocate_exact_size(btn_size, egui::Sense::drag());
+                            if r.dragged() {
+                                *drag_delta += r.drag_delta();
+                                *is_dragging = true;
+                            }
+                        };
+
+                        let draw_dir_btn = |ui: &mut egui::Ui,
+                                            dir: i8,
+                                            tooltip: &str,
+                                            drag_delta: &mut egui::Vec2,
+                                            is_dragging: &mut bool|
+                         -> bool {
                             let (rect, resp) =
-                                ui.allocate_exact_size(btn_size, egui::Sense::click());
-                            let fill = if resp.is_pointer_button_down_on() {
-                                egui::Color32::from_rgba_unmultiplied(56, 189, 248, 220)
+                                ui.allocate_exact_size(btn_size, egui::Sense::click_and_drag());
+                            if resp.dragged() {
+                                *drag_delta += resp.drag_delta();
+                                *is_dragging = true;
+                            }
+                            let fill = if resp.is_pointer_button_down_on() && !resp.dragged() {
+                                egui::Color32::from_rgba_unmultiplied(56, 189, 248, 175)
                             } else if resp.hovered() {
-                                egui::Color32::from_rgba_unmultiplied(45, 62, 92, 220)
+                                egui::Color32::from_rgba_unmultiplied(45, 62, 92, 135)
                             } else {
-                                egui::Color32::from_rgba_unmultiplied(30, 41, 59, 200)
+                                egui::Color32::from_rgba_unmultiplied(25, 36, 54, 88)
                             };
                             let painter = ui.painter();
-                            painter.rect_filled(rect, egui::Rounding::same(9.0), fill);
+                            painter.rect_filled(rect, egui::Rounding::same(6.5), fill);
                             painter.rect_stroke(
                                 rect,
-                                egui::Rounding::same(9.0),
+                                egui::Rounding::same(6.5),
                                 egui::Stroke::new(
                                     1.0_f32,
-                                    egui::Color32::from_rgba_unmultiplied(148, 163, 184, 70),
+                                    egui::Color32::from_rgba_unmultiplied(148, 163, 184, 42),
                                 ),
                             );
 
                             let c = rect.center();
-                            let r = 7.5_f32;
-                            let fg = egui::Color32::from_rgb(241, 245, 249);
+                            let r = 5.2_f32;
+                            let fg =
+                                egui::Color32::from_rgba_unmultiplied(241, 245, 249, 165);
                             match dir {
                                 0 => {
-                                    // Up triangle logo
                                     painter.add(egui::Shape::convex_polygon(
                                         vec![
                                             egui::pos2(c.x, c.y - r),
@@ -884,7 +975,6 @@ impl CfrdApp {
                                     ));
                                 }
                                 1 => {
-                                    // Down triangle logo
                                     painter.add(egui::Shape::convex_polygon(
                                         vec![
                                             egui::pos2(c.x, c.y + r),
@@ -896,7 +986,6 @@ impl CfrdApp {
                                     ));
                                 }
                                 2 => {
-                                    // Left triangle logo
                                     painter.add(egui::Shape::convex_polygon(
                                         vec![
                                             egui::pos2(c.x - r, c.y),
@@ -908,7 +997,6 @@ impl CfrdApp {
                                     ));
                                 }
                                 3 => {
-                                    // Right triangle logo
                                     painter.add(egui::Shape::convex_polygon(
                                         vec![
                                             egui::pos2(c.x + r, c.y),
@@ -920,47 +1008,105 @@ impl CfrdApp {
                                     ));
                                 }
                                 _ => {
-                                    // Center OK / Enter circle logo
                                     painter.circle_filled(
                                         c,
-                                        5.5,
-                                        egui::Color32::from_rgb(56, 189, 248),
+                                        3.8,
+                                        egui::Color32::from_rgba_unmultiplied(
+                                            56, 189, 248, 175,
+                                        ),
                                     );
                                 }
                             }
-                            resp.on_hover_text(tooltip).clicked()
+                            let clicked = resp.on_hover_text(tooltip).clicked();
+                            clicked && !*is_dragging
                         };
 
-                        // Row 1: [ ] [▲] [ ]
+                        let mut send_key: Option<KeyCode> = None;
+
+                        // Row 1: [drag] [▲] [drag]
                         ui.horizontal(|ui| {
-                            ui.allocate_exact_size(btn_size, egui::Sense::hover());
-                            if draw_dir_btn(ui, 0, lang.tr("Atas (Arrow Up)", "Up (Arrow Up)", "上 (方向上)")) {
-                                self.send_key_with_sticky(KeyCode::ArrowUp);
+                            draw_corner_drag(ui, &mut drag_delta, &mut is_dragging);
+                            if draw_dir_btn(
+                                ui,
+                                0,
+                                lang.tr("Atas (Arrow Up)", "Up (Arrow Up)", "上 (方向上)"),
+                                &mut drag_delta,
+                                &mut is_dragging,
+                            ) {
+                                send_key = Some(KeyCode::ArrowUp);
                             }
-                            ui.allocate_exact_size(btn_size, egui::Sense::hover());
+                            draw_corner_drag(ui, &mut drag_delta, &mut is_dragging);
                         });
                         // Row 2: [◀] [●] [▶]
                         ui.horizontal(|ui| {
-                            if draw_dir_btn(ui, 2, lang.tr("Kiri (Arrow Left)", "Left (Arrow Left)", "左 (方向左)")) {
-                                self.send_key_with_sticky(KeyCode::ArrowLeft);
+                            if draw_dir_btn(
+                                ui,
+                                2,
+                                lang.tr("Kiri (Arrow Left)", "Left (Arrow Left)", "左 (方向左)"),
+                                &mut drag_delta,
+                                &mut is_dragging,
+                            ) {
+                                send_key = Some(KeyCode::ArrowLeft);
                             }
-                            if draw_dir_btn(ui, 4, lang.tr("OK / Enter", "OK / Enter", "确认 / 回车")) {
-                                self.send_key_with_sticky(KeyCode::Enter);
+                            if draw_dir_btn(
+                                ui,
+                                4,
+                                lang.tr("OK / Enter", "OK / Enter", "确认 / 回车"),
+                                &mut drag_delta,
+                                &mut is_dragging,
+                            ) {
+                                send_key = Some(KeyCode::Enter);
                             }
-                            if draw_dir_btn(ui, 3, lang.tr("Kanan (Arrow Right)", "Right (Arrow Right)", "右 (方向右)")) {
-                                self.send_key_with_sticky(KeyCode::ArrowRight);
+                            if draw_dir_btn(
+                                ui,
+                                3,
+                                lang.tr(
+                                    "Kanan (Arrow Right)",
+                                    "Right (Arrow Right)",
+                                    "右 (方向右)",
+                                ),
+                                &mut drag_delta,
+                                &mut is_dragging,
+                            ) {
+                                send_key = Some(KeyCode::ArrowRight);
                             }
                         });
-                        // Row 3: [ ] [▼] [ ]
+                        // Row 3: [drag] [▼] [drag]
                         ui.horizontal(|ui| {
-                            ui.allocate_exact_size(btn_size, egui::Sense::hover());
-                            if draw_dir_btn(ui, 1, lang.tr("Bawah (Arrow Down)", "Down (Arrow Down)", "下 (方向下)")) {
-                                self.send_key_with_sticky(KeyCode::ArrowDown);
+                            draw_corner_drag(ui, &mut drag_delta, &mut is_dragging);
+                            if draw_dir_btn(
+                                ui,
+                                1,
+                                lang.tr("Bawah (Arrow Down)", "Down (Arrow Down)", "下 (方向下)"),
+                                &mut drag_delta,
+                                &mut is_dragging,
+                            ) {
+                                send_key = Some(KeyCode::ArrowDown);
                             }
-                            ui.allocate_exact_size(btn_size, egui::Sense::hover());
+                            draw_corner_drag(ui, &mut drag_delta, &mut is_dragging);
                         });
+
+                        if let Some(k) = send_key {
+                            self.send_key_with_sticky(k);
+                        }
                     });
             });
+
+        if reset_pos {
+            self.dpad_pos = None;
+            self.dpad_dragging = false;
+        } else if is_dragging {
+            let next = clamped_pos + drag_delta;
+            self.dpad_pos = Some(egui::pos2(
+                next.x.clamp(min_x, max_x),
+                next.y.clamp(min_y, max_y),
+            ));
+            self.dpad_dragging = true;
+            ctx.request_repaint();
+        } else {
+            self.dpad_dragging = false;
+        }
+
         Some(area_resp.response.rect)
     }
 
@@ -3293,9 +3439,12 @@ impl CfrdApp {
             && !self.show_bug_report_panel
         {
             if self.hud_hidden {
+                self.dpad_dragging = false;
                 blocked_overlay_rect = self.render_hidden_hud_controls(ctx);
             } else if self.profile.show_dpad {
                 blocked_overlay_rect = self.render_bottom_right_dpad(ctx);
+            } else {
+                self.dpad_dragging = false;
             }
         }
 
@@ -3309,11 +3458,12 @@ impl CfrdApp {
             }
         }
 
-        // Forward mouse, touchscreen, pinch-zoom, pan & keyboard input (paused while overlay panel is open)
+        // Forward mouse, touchscreen, pinch-zoom, pan & keyboard input (paused while overlay panel or D-Pad drag is active)
         let modal_open = self.show_clipboard_panel
             || self.show_file_panel
             || self.show_about_panel
-            || self.show_bug_report_panel;
+            || self.show_bug_report_panel
+            || self.dpad_dragging;
         if !self.remote_locked && !modal_open {
             if let (Some(vp_rect), Some(img_rect)) = (viewport_rect_opt, rendered_rect) {
                 let allow_keyboard = focused
