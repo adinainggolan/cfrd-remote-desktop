@@ -226,9 +226,12 @@ pub extern "system" fn Java_com_cfrd_server_NativeServer_nativeStartServer<'loca
         });
     }
 
+    let is_tailscale_mode = tunnel_mode_str.trim().eq_ignore_ascii_case("tailscale");
     let mode = match tunnel_mode_str.trim().to_ascii_lowercase().as_str() {
         "quick" => TunnelMode::Quick,
         "named" => TunnelMode::Named,
+        // On Android, Tailscale runs via the Android Tailscale VPN app (no separate CLI binary),
+        // so we bind directly on 0.0.0.0:<port> and expose the detected 100.64.0.0/10 VPN IP.
         _ => TunnelMode::None,
     };
     let bind_port = if port > 0 && port <= 65535 {
@@ -259,6 +262,8 @@ pub extern "system" fn Java_com_cfrd_server_NativeServer_nativeStartServer<'loca
         } else {
             cloudflared_bin.trim().to_string()
         },
+        tailscale_bin: "tailscale".to_string(),
+        tailscale_serve: false,
         backend: BackendChoice::Auto,
         codec: CodecChoice::H264,
         quality: 68,
@@ -334,6 +339,10 @@ pub extern "system" fn Java_com_cfrd_server_NativeServer_nativeStartServer<'loca
                     match mode {
                         TunnelMode::Quick => "Menghubungkan Cloudflare Quick Tunnel...",
                         TunnelMode::Named => "Menghubungkan Cloudflare Named Tunnel...",
+                        TunnelMode::Tailscale => "Server Aktif (Tailscale WireGuard P2P)",
+                        TunnelMode::None if is_tailscale_mode => {
+                            "Server Aktif (Tailscale WireGuard P2P + LAN)"
+                        }
                         TunnelMode::None => "Server Aktif (Mode LAN / Wi-Fi)",
                     },
                     "",

@@ -27,6 +27,8 @@ pub enum TunnelMode {
     Quick,
     /// Named Cloudflare Tunnel using a token from Cloudflare Zero Trust Dashboard
     Named,
+    /// Direct WireGuard P2P mesh via Tailscale (ws://<100.x.y.z>:port/ws or Tailscale Serve wss://<host>.ts.net/ws)
+    Tailscale,
     /// Do not spawn cloudflared (use external cloudflared service or direct LAN)
     None,
 }
@@ -81,6 +83,14 @@ pub struct ServerConfig {
     /// Path to the cloudflared binary
     #[arg(long, default_value = "cloudflared", env = "CLOUDFLARED_BIN")]
     pub cloudflared_bin: String,
+
+    /// Path to the tailscale CLI binary (used when --tunnel=tailscale)
+    #[arg(long, default_value = "tailscale", env = "TAILSCALE_BIN")]
+    pub tailscale_bin: String,
+
+    /// Use `tailscale serve` for HTTPS/WSS inside your tailnet (requires HTTPS enabled in Tailscale)
+    #[arg(long, default_value_t = false, env = "CFRD_TAILSCALE_SERVE")]
+    pub tailscale_serve: bool,
 
     /// Display capture & input backend
     #[arg(long, value_enum, default_value_t = BackendChoice::Auto, env = "CFRD_BACKEND")]

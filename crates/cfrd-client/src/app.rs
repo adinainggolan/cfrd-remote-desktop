@@ -7,10 +7,13 @@ use eframe::egui;
 use tokio::sync::mpsc;
 
 use crate::clipboard;
-use crate::config::ClientProfile;
+use crate::config::{ClientProfile, ConnectionMode};
 use crate::input::{InputTranslator, TouchPointerMode, TouchVisualKind};
 use crate::network::{
     spawn_network_session, ConnectParams, FrameQueue, FrameUpdate, NetworkCommand, NetworkEvent,
+};
+use crate::tailscale::{
+    build_peer_ws_url, query_local_tailscale_status, TailscaleStatus,
 };
 use crate::PlatformHooks;
 
@@ -133,6 +136,13 @@ pub struct CfrdApp {
     local_list_error: Option<String>,
     next_transfer_id: u64,
     transfers: Vec<TransferStatus>,
+
+    // Tailscale peer discovery state (async background refresh)
+    tailscale_status: Arc<Mutex<Option<TailscaleStatus>>>,
+    tailscale_loading: Arc<Mutex<bool>>,
+    tailscale_port: u16,
+    tailscale_use_serve_https: bool,
+    tailscale_initial_queried: bool,
 }
 
 impl CfrdApp {
@@ -225,14 +235,48 @@ impl CfrdApp {
             local_list_error: None,
             next_transfer_id: 1,
             transfers: Vec::new(),
+            tailscale_status: Arc::new(Mutex::new(None)),
+            tailscale_loading: Arc::new(Mutex::new(false)),
+            tailscale_port: 8443,
+            tailscale_use_serve_https: false,
+            tailscale_initial_queried: false,
         };
         app.refresh_local_dir();
         app
     }
 
+    fn refresh_tailscale_peers(&mut self, ctx: &egui::Context) {
+        if let Ok(mut loading) = self.tailscale_loading.lock() {
+            if *loading {
+                return;
+            }
+            *loading = true;
+        }
+        let status_slot = self.tailscale_status.clone();
+        let loading_slot = self.tailscale_loading.clone();
+        let repaint_ctx = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let status = query_local_tailscale_status();
+            if let Ok(mut s) = status_slot.lock() {
+                *s = Some(status);
+            }
+            if let Ok(mut l) = loading_slot.lock() {
+                *l = false;
+            }
+            repaint_ctx.request_repaint();
+        });
+    }
+
     fn connect(&mut self, ctx: &egui::Context) {
         if self.profile.server_url.trim().is_empty() {
-            self.status_message = Some("Masukkan URL Cloudflare Tunnel terlebih dahulu.".into());
+            self.status_message = Some(match self.profile.connection_mode {
+                ConnectionMode::Cloudflare => {
+                    "Masukkan URL Cloudflare Tunnel terlebih dahulu.".into()
+                }
+                ConnectionMode::Tailscale => {
+                    "Masukkan IP Tailscale (100.x.y.z) atau pilih peer terlebih dahulu.".into()
+                }
+            });
             self.is_error = true;
             return;
         }
@@ -855,13 +899,14 @@ impl CfrdApp {
                 ui.vertical_centered(|ui| {
                     ui.add_space(top_pad);
                     ui.heading(
-                        egui::RichText::new("CFRD — Cloudflare Remote Desktop")
-                            .size(if cfg!(target_os = "android") { 21.0 } else { 26.0 })
+                        egui::RichText::new("CFRD — Cloudflare & Tailscale Remote Desktop")
+                            .size(if cfg!(target_os = "android") { 19.0 } else { 25.0 })
                             .strong(),
                     );
                     ui.label(
                         egui::RichText::new(format!(
-                            "{client_platform} -> Ubuntu Server via Cloudflare Tunnel (WSS)"
+                            "{client_platform} v{}  •  Cloudflare Tunnel (WSS) & Tailscale WireGuard P2P",
+                            env!("CARGO_PKG_VERSION")
                         ))
                         .color(egui::Color32::GRAY),
                     );
@@ -961,14 +1006,209 @@ impl CfrdApp {
                                 });
 
                                 ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new("Server URL (Cloudflare Tunnel)").strong(),
-                                );
+                                ui.label(egui::RichText::new("Jalur Koneksi (Transport)").strong());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add_enabled_ui(!is_connecting, |ui| {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.profile.connection_mode,
+                                                ConnectionMode::Cloudflare,
+                                                "Cloudflare Tunnel (WSS)",
+                                            )
+                                            .changed()
+                                        {
+                                            self.profile.save();
+                                        }
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.profile.connection_mode,
+                                                ConnectionMode::Tailscale,
+                                                "Tailscale (Direct P2P)",
+                                            )
+                                            .changed()
+                                        {
+                                            self.profile.save();
+                                            self.show_cf_access = false;
+                                            if !self.tailscale_initial_queried {
+                                                self.tailscale_initial_queried = true;
+                                                self.refresh_tailscale_peers(ctx);
+                                            }
+                                        }
+                                    });
+                                });
+
+                                if self.profile.connection_mode == ConnectionMode::Tailscale {
+                                    if !self.tailscale_initial_queried {
+                                        self.tailscale_initial_queried = true;
+                                        self.refresh_tailscale_peers(ctx);
+                                    }
+                                    ui.add_space(6.0);
+                                    egui::Frame::group(ui.style())
+                                        .fill(egui::Color32::from_rgb(24, 30, 42))
+                                        .inner_margin(egui::Margin::same(10.0))
+                                        .rounding(egui::Rounding::same(6.0))
+                                        .show(ui, |ui| {
+                                            let is_loading = self
+                                                .tailscale_loading
+                                                .lock()
+                                                .map(|g| *g)
+                                                .unwrap_or(false);
+                                            let ts_snapshot = self
+                                                .tailscale_status
+                                                .lock()
+                                                .ok()
+                                                .and_then(|g| g.clone());
+
+                                            ui.horizontal_wrapped(|ui| {
+                                                if let Some(st) = &ts_snapshot {
+                                                    if st.running {
+                                                        let ip = st
+                                                            .self_ip
+                                                            .as_deref()
+                                                            .unwrap_or("100.x.x.x");
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "● Tailscale Aktif ({ip})"
+                                                            ))
+                                                            .color(egui::Color32::from_rgb(
+                                                                76, 217, 100,
+                                                            ))
+                                                            .strong(),
+                                                        );
+                                                    } else {
+                                                        ui.label(
+                                                            egui::RichText::new(
+                                                                "○ Tailscale Lokal Tidak Aktif",
+                                                            )
+                                                            .color(egui::Color32::from_rgb(
+                                                                240, 175, 70,
+                                                            ))
+                                                            .strong(),
+                                                        );
+                                                    }
+                                                } else {
+                                                    ui.label("Memeriksa status Tailscale...");
+                                                }
+
+                                                if is_loading {
+                                                    ui.spinner();
+                                                } else if ui
+                                                    .add_enabled(
+                                                        !is_connecting,
+                                                        egui::Button::new("Refresh Peer"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.refresh_tailscale_peers(ctx);
+                                                }
+                                            });
+
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label("Port:");
+                                                ui.add_enabled(
+                                                    !is_connecting && !self.tailscale_use_serve_https,
+                                                    egui::DragValue::new(&mut self.tailscale_port)
+                                                        .range(1..=65535)
+                                                        .speed(1.0),
+                                                );
+                                                ui.checkbox(
+                                                    &mut self.tailscale_use_serve_https,
+                                                    "Tailscale Serve (HTTPS/WSS)",
+                                                );
+                                            });
+
+                                            if let Some(st) = &ts_snapshot {
+                                                if let Some(err) = &st.error {
+                                                    ui.label(
+                                                        egui::RichText::new(err)
+                                                            .small()
+                                                            .color(egui::Color32::GRAY),
+                                                    );
+                                                }
+                                                if !st.peers.is_empty() {
+                                                    ui.add_space(4.0);
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            "Klik perangkat Tailscale untuk mengisi URL:",
+                                                        )
+                                                        .small()
+                                                        .color(egui::Color32::GRAY),
+                                                    );
+                                                    egui::ScrollArea::vertical()
+                                                        .id_salt("tailscale_peers_scroll")
+                                                        .max_height(130.0)
+                                                        .show(ui, |ui| {
+                                                            for peer in &st.peers {
+                                                                let dot = if peer.online {
+                                                                    "●"
+                                                                } else {
+                                                                    "○"
+                                                                };
+                                                                let label = format!(
+                                                                    "{dot} {}  ({})  [{}]",
+                                                                    peer.hostname,
+                                                                    peer.ipv4,
+                                                                    peer.os
+                                                                );
+                                                                let color = if peer.online {
+                                                                    egui::Color32::from_rgb(
+                                                                        225, 240, 255,
+                                                                    )
+                                                                } else {
+                                                                    egui::Color32::GRAY
+                                                                };
+                                                                if ui
+                                                                    .add_enabled(
+                                                                        !is_connecting,
+                                                                        egui::Button::new(
+                                                                            egui::RichText::new(
+                                                                                label,
+                                                                            )
+                                                                            .color(color),
+                                                                        )
+                                                                        .min_size(egui::vec2(
+                                                                            ui.available_width(),
+                                                                            24.0,
+                                                                        )),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    self.profile.server_url =
+                                                                        build_peer_ws_url(
+                                                                            peer,
+                                                                            self.tailscale_port,
+                                                                            self.tailscale_use_serve_https,
+                                                                        );
+                                                                    self.profile_name_draft =
+                                                                        format!(
+                                                                            "TS: {}",
+                                                                            peer.hostname
+                                                                        );
+                                                                }
+                                                            }
+                                                        });
+                                                }
+                                            }
+                                        });
+                                }
+
+                                ui.add_space(10.0);
+                                let (url_label, url_hint) = match self.profile.connection_mode {
+                                    ConnectionMode::Cloudflare => (
+                                        "Server URL (Cloudflare Tunnel)",
+                                        "https://remote.example.com",
+                                    ),
+                                    ConnectionMode::Tailscale => (
+                                        "Alamat Server Tailscale (IP 100.x.y.z / MagicDNS)",
+                                        "100.x.y.z atau nama-pc.tailxxxx.ts.net",
+                                    ),
+                                };
+                                ui.label(egui::RichText::new(url_label).strong());
                                 let url_resp = ui.add_enabled(
                                     !is_connecting,
                                     egui::TextEdit::singleline(&mut self.profile.server_url)
                                         .desired_width(f32::INFINITY)
-                                        .hint_text("https://remote.example.com"),
+                                        .hint_text(url_hint),
                                 );
                                 self.frame_text_edit_focused |= url_resp.has_focus();
 
@@ -1051,26 +1291,32 @@ impl CfrdApp {
                                     });
                                 });
 
-                                ui.add_space(6.0);
-                                ui.checkbox(
-                                    &mut self.show_cf_access,
-                                    "Gunakan Cloudflare Access Service Token (opsional)",
-                                );
-                                if self.show_cf_access {
-                                    ui.add_space(4.0);
-                                    ui.label("CF-Access-Client-Id");
-                                    let id_resp = ui.add(
-                                        egui::TextEdit::singleline(&mut self.profile.cf_access_client_id)
-                                            .desired_width(f32::INFINITY),
+                                if self.profile.connection_mode == ConnectionMode::Cloudflare {
+                                    ui.add_space(6.0);
+                                    ui.checkbox(
+                                        &mut self.show_cf_access,
+                                        "Gunakan Cloudflare Access Service Token (opsional)",
                                     );
-                                    self.frame_text_edit_focused |= id_resp.has_focus();
-                                    ui.label("CF-Access-Client-Secret");
-                                    let sec_resp = ui.add(
-                                        egui::TextEdit::singleline(&mut self.cf_access_client_secret)
+                                    if self.show_cf_access {
+                                        ui.add_space(4.0);
+                                        ui.label("CF-Access-Client-Id");
+                                        let id_resp = ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.profile.cf_access_client_id,
+                                            )
+                                            .desired_width(f32::INFINITY),
+                                        );
+                                        self.frame_text_edit_focused |= id_resp.has_focus();
+                                        ui.label("CF-Access-Client-Secret");
+                                        let sec_resp = ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.cf_access_client_secret,
+                                            )
                                             .password(true)
                                             .desired_width(f32::INFINITY),
-                                    );
-                                    self.frame_text_edit_focused |= sec_resp.has_focus();
+                                        );
+                                        self.frame_text_edit_focused |= sec_resp.has_focus();
+                                    }
                                 }
 
                                 ui.add_space(6.0);
@@ -1134,7 +1380,14 @@ impl CfrdApp {
                                 ui.horizontal(|ui| {
                                     if is_connecting {
                                         ui.spinner();
-                                        ui.label("Menghubungkan melalui Cloudflare Tunnel...");
+                                        ui.label(match self.profile.connection_mode {
+                                            ConnectionMode::Cloudflare => {
+                                                "Menghubungkan melalui Cloudflare Tunnel..."
+                                            }
+                                            ConnectionMode::Tailscale => {
+                                                "Menghubungkan melalui Tailscale WireGuard..."
+                                            }
+                                        });
                                         if ui.button("Batal").clicked() {
                                             self.disconnect();
                                         }

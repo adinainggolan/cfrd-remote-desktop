@@ -60,12 +60,13 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
     public static final String EXTRA_PUBLIC_URL = "public_url";
 
     public interface StatusListener {
-        void onStateChanged(boolean running, String statusText, String wsUrl, String lanUrl, String password);
+        void onStateChanged(boolean running, String statusText, String wsUrl, String tailscaleUrl, String lanUrl, String password);
     }
 
     private static volatile boolean sRunning = false;
     private static volatile String sStatusText = "Server belum berjalan";
     private static volatile String sWsUrl = "";
+    private static volatile String sTailscaleUrl = "";
     private static volatile String sLanUrl = "";
     private static volatile String sPassword = "";
     private static volatile StatusListener sListener = null;
@@ -85,12 +86,41 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
     public static void setStatusListener(StatusListener listener) {
         sListener = listener;
         if (listener != null) {
-            listener.onStateChanged(sRunning, sStatusText, sWsUrl, sLanUrl, sPassword);
+            listener.onStateChanged(sRunning, sStatusText, sWsUrl, sTailscaleUrl, sLanUrl, sPassword);
         }
     }
 
     public static boolean isRunning() {
         return sRunning;
+    }
+
+    public static boolean isTailscaleIpv4(Inet4Address addr) {
+        byte[] b = addr.getAddress();
+        if (b == null || b.length != 4) {
+            return false;
+        }
+        int a = b[0] & 0xFF;
+        int c = b[1] & 0xFF;
+        return a == 100 && c >= 64 && c <= 127;
+    }
+
+    public static String getTailscaleIpv4Address() {
+        try {
+            List<NetworkInterface> ifaces = Collections.list(NetworkInterface.getNetworkInterfaces());
+            for (NetworkInterface nif : ifaces) {
+                if (!nif.isUp() || nif.isLoopback()) {
+                    continue;
+                }
+                for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
+                    if (addr instanceof Inet4Address && isTailscaleIpv4((Inet4Address) addr)) {
+                        return addr.getHostAddress();
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to enumerate Tailscale IP: " + e.getMessage());
+        }
+        return "";
     }
 
     public static String getLocalIpv4Address() {
@@ -102,11 +132,11 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
                     continue;
                 }
                 String name = nif.getName().toLowerCase();
-                if (name.startsWith("rmnet") || name.startsWith("dummy")) {
+                if (name.startsWith("rmnet") || name.startsWith("dummy") || name.startsWith("tun")) {
                     continue;
                 }
                 for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
-                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress() && !isTailscaleIpv4((Inet4Address) addr)) {
                         String ip = addr.getHostAddress();
                         if (name.startsWith("wlan") || name.startsWith("eth") || name.startsWith("ap")) {
                             return ip;
@@ -146,7 +176,7 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
             String publicUrl = intent.getStringExtra(EXTRA_PUBLIC_URL);
 
             if (resultData == null) {
-                publishState(false, "Izin rekam layar dibatalkan", "", "", "");
+                publishState(false, "Izin rekam layar dibatalkan", "", "", "", "");
                 stopSelf();
                 return START_NOT_STICKY;
             }
@@ -204,14 +234,14 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
 
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         if (mpm == null) {
-            publishState(false, "MediaProjection tidak tersedia di perangkat ini", "", "", "");
+            publishState(false, "MediaProjection tidak tersedia di perangkat ini", "", "", "", "");
             stopSelf();
             return;
         }
 
         mediaProjection = mpm.getMediaProjection(resultCode, resultData);
         if (mediaProjection == null) {
-            publishState(false, "Gagal mendapatkan izin MediaProjection", "", "", "");
+            publishState(false, "Gagal mendapatkan izin MediaProjection", "", "", "", "");
             stopSelf();
             return;
         }
@@ -231,6 +261,8 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
         captureHandler = new Handler(captureThread.getLooper());
 
         sPassword = password;
+        String tsIp = getTailscaleIpv4Address();
+        sTailscaleUrl = tsIp.isEmpty() ? "" : ("ws://" + tsIp + ":" + port + "/ws");
         sLanUrl = "ws://" + getLocalIpv4Address() + ":" + port + "/ws";
 
         String cloudflaredPath = getApplicationInfo().nativeLibraryDir + "/libcloudflared.so";
@@ -256,7 +288,7 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
                 this);
 
         if (!ok) {
-            publishState(false, "Gagal menjalankan engine Rust server", "", "", "");
+            publishState(false, "Gagal menjalankan engine Rust server", "", "", "", "");
             stopCaptureAndServer();
             stopSelf();
             return;
@@ -399,7 +431,7 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
     private void stopCaptureAndServer() {
         NativeServer.nativeStopServer();
         stopCaptureResourcesOnly();
-        publishState(false, "Server dihentikan", "", "", sPassword);
+        publishState(false, "Server dihentikan", "", sTailscaleUrl, "", sPassword);
     }
 
     private void acquireWakeLock() {
@@ -463,10 +495,11 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
     }
 
     private void publishState(final boolean running, final String status, final String wsUrl,
-                              final String lanUrl, final String password) {
+                              final String tailscaleUrl, final String lanUrl, final String password) {
         sRunning = running;
         sStatusText = status;
         sWsUrl = wsUrl;
+        sTailscaleUrl = tailscaleUrl;
         sLanUrl = lanUrl;
         sPassword = password;
 
@@ -476,13 +509,15 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
                 if (running) {
                     NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                     if (nm != null) {
-                        String summary = (wsUrl != null && !wsUrl.isEmpty()) ? wsUrl : status;
+                        String summary = (wsUrl != null && !wsUrl.isEmpty())
+                                ? wsUrl
+                                : ((tailscaleUrl != null && !tailscaleUrl.isEmpty()) ? tailscaleUrl : status);
                         nm.notify(NOTIF_ID, buildNotification(summary));
                     }
                 }
                 StatusListener l = sListener;
                 if (l != null) {
-                    l.onStateChanged(running, status, wsUrl, lanUrl, password);
+                    l.onStateChanged(running, status, wsUrl, tailscaleUrl, lanUrl, password);
                 }
             }
         });
@@ -492,7 +527,7 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
 
     @Override
     public void onServerStatus(boolean running, String statusText, String wsUrl) {
-        publishState(running, statusText, wsUrl != null ? wsUrl : "", sLanUrl, sPassword);
+        publishState(running, statusText, wsUrl != null ? wsUrl : "", sTailscaleUrl, sLanUrl, sPassword);
     }
 
     @Override

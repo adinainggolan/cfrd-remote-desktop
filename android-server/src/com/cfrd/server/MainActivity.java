@@ -52,6 +52,8 @@ public class MainActivity extends Activity implements ScreenCaptureService.Statu
     private TextView statusDetail;
     private TextView cfUrlText;
     private Button copyCfBtn;
+    private TextView tsUrlText;
+    private Button copyTsBtn;
     private TextView lanUrlText;
     private Button copyLanBtn;
 
@@ -67,6 +69,7 @@ public class MainActivity extends Activity implements ScreenCaptureService.Statu
     private Button startStopBtn;
 
     private String currentWsUrl = "";
+    private String currentTsUrl = "";
     private String currentLanUrl = "";
     private boolean serverRunning = false;
 
@@ -190,7 +193,7 @@ public class MainActivity extends Activity implements ScreenCaptureService.Statu
         root.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("Remote Desktop Host over Cloudflare Tunnel  •  "
+        subtitle.setText("Cloudflare Tunnel & Tailscale WireGuard Host  •  "
                 + (Build.MANUFACTURER + " " + Build.MODEL).trim());
         subtitle.setTextColor(TEXT_MUTED);
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
@@ -247,6 +250,41 @@ public class MainActivity extends Activity implements ScreenCaptureService.Statu
             }
         });
         cfRow.addView(copyCfBtn);
+
+        // Tailscale URL row
+        LinearLayout tsRow = new LinearLayout(this);
+        tsRow.setOrientation(LinearLayout.HORIZONTAL);
+        tsRow.setGravity(Gravity.CENTER_VERTICAL);
+        tsRow.setBackground(roundedBox(INPUT_BG, CARD_BORDER, 8));
+        tsRow.setPadding(dp(10), dp(8), dp(8), dp(8));
+        LinearLayout.LayoutParams tsRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tsRowLp.bottomMargin = dp(8);
+        statusCard.addView(tsRow, tsRowLp);
+
+        String detectedTs = ScreenCaptureService.getTailscaleIpv4Address();
+        tsUrlText = new TextView(this);
+        tsUrlText.setText(detectedTs.isEmpty()
+                ? "Tailscale: (VPN Tailscale belum aktif)"
+                : ("Tailscale: ws://" + detectedTs + ":8443/ws"));
+        tsUrlText.setTextColor(detectedTs.isEmpty() ? TEXT_MUTED : ACCENT_GREEN);
+        tsUrlText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tsUrlText.setTypeface(Typeface.MONOSPACE);
+        tsRow.addView(tsUrlText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        copyTsBtn = createSmallButton("Salin", detectedTs.isEmpty() ? Color.parseColor("#334155") : ACCENT_BLUE);
+        copyTsBtn.setEnabled(!detectedTs.isEmpty());
+        copyTsBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String ip = ScreenCaptureService.getTailscaleIpv4Address();
+                String url = !currentTsUrl.isEmpty()
+                        ? currentTsUrl
+                        : (ip.isEmpty() ? "" : ("ws://" + ip + ":" + parsePort() + "/ws"));
+                copyToClipboard("CFRD Tailscale URL", url);
+            }
+        });
+        tsRow.addView(copyTsBtn);
 
         // LAN URL row
         LinearLayout lanRow = new LinearLayout(this);
@@ -358,6 +396,7 @@ public class MainActivity extends Activity implements ScreenCaptureService.Statu
         String[] tunnelOptions = new String[] {
                 "Cloudflare Quick Tunnel (Otomatis, Gratis)",
                 "Cloudflare Named Tunnel (Token Zero Trust)",
+                "Tailscale Direct P2P (WireGuard VPN)",
                 "Wi-Fi / LAN Lokal Saja (Tanpa Tunnel)"
         };
         ArrayAdapter<String> adapter = new ArrayAdapter<>(
@@ -485,6 +524,7 @@ public class MainActivity extends Activity implements ScreenCaptureService.Statu
         int idx = tunnelSpinner.getSelectedItemPosition();
         if (idx == 0) return "quick";
         if (idx == 1) return "named";
+        if (idx == 2) return "tailscale";
         return "none";
     }
 
@@ -573,9 +613,13 @@ public class MainActivity extends Activity implements ScreenCaptureService.Statu
     }
 
     @Override
-    public void onStateChanged(boolean running, String statusText, String wsUrl, String lanUrl, String password) {
+    public void onStateChanged(boolean running, String statusText, String wsUrl, String tailscaleUrl, String lanUrl, String password) {
         serverRunning = running;
         currentWsUrl = (wsUrl != null) ? wsUrl : "";
+        String liveTsIp = ScreenCaptureService.getTailscaleIpv4Address();
+        currentTsUrl = (tailscaleUrl != null && !tailscaleUrl.isEmpty())
+                ? tailscaleUrl
+                : (liveTsIp.isEmpty() ? "" : ("ws://" + liveTsIp + ":" + parsePort() + "/ws"));
         currentLanUrl = (lanUrl != null && !lanUrl.isEmpty())
                 ? lanUrl
                 : ("ws://" + ScreenCaptureService.getLocalIpv4Address() + ":" + parsePort() + "/ws");
@@ -599,11 +643,24 @@ public class MainActivity extends Activity implements ScreenCaptureService.Statu
             copyCfBtn.setEnabled(true);
             copyCfBtn.setBackground(roundedBox(ACCENT_BLUE, 0, 8));
         } else {
-            cfUrlText.setText("Cloudflare: (tidak aktif / mode LAN)");
+            cfUrlText.setText("Cloudflare: (tidak aktif / mode Tailscale & LAN)");
             cfUrlText.setTextColor(TEXT_MUTED);
             copyCfBtn.setEnabled(false);
             copyCfBtn.setBackground(roundedBox(Color.parseColor("#334155"), 0, 8));
         }
+
+        if (!currentTsUrl.isEmpty()) {
+            tsUrlText.setText("Tailscale: " + currentTsUrl);
+            tsUrlText.setTextColor(ACCENT_GREEN);
+            copyTsBtn.setEnabled(true);
+            copyTsBtn.setBackground(roundedBox(ACCENT_BLUE, 0, 8));
+        } else {
+            tsUrlText.setText("Tailscale: (VPN Tailscale belum aktif)");
+            tsUrlText.setTextColor(TEXT_MUTED);
+            copyTsBtn.setEnabled(false);
+            copyTsBtn.setBackground(roundedBox(Color.parseColor("#334155"), 0, 8));
+        }
+
         lanUrlText.setText("Wi-Fi / LAN: " + currentLanUrl);
         setInputsEnabled(!running);
     }

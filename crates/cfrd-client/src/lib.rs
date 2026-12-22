@@ -3,6 +3,7 @@ pub mod clipboard;
 pub mod config;
 pub mod input;
 pub mod network;
+pub mod tailscale;
 
 use std::path::PathBuf;
 

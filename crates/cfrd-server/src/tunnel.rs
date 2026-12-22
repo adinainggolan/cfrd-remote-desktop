@@ -8,12 +8,17 @@ use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
 use crate::config::{ServerConfig, TunnelMode};
+use crate::tailscale;
 
-/// Manages the lifecycle of a spawned `cloudflared` tunnel process.
+/// Manages the lifecycle of a spawned `cloudflared` or `tailscale serve` tunnel.
 pub struct TunnelGuard {
     child: Option<Child>,
+    tailscale_serve_bin: Option<String>,
     pub public_http_url: Option<String>,
     pub public_ws_url: Option<String>,
+    pub tailscale_ip: Option<String>,
+    pub tailscale_dns: Option<String>,
+    pub tailscale_alt_ws_url: Option<String>,
 }
 
 impl TunnelGuard {
@@ -32,12 +37,58 @@ impl TunnelGuard {
                     .or_else(|| Some(format!("ws://{}:{}/ws", cfg.bind, cfg.port)));
                 Ok(Self {
                     child: None,
+                    tailscale_serve_bin: None,
                     public_http_url,
                     public_ws_url,
+                    tailscale_ip: None,
+                    tailscale_dns: None,
+                    tailscale_alt_ws_url: None,
                 })
             }
             TunnelMode::Quick => Self::start_quick_tunnel(cfg).await,
             TunnelMode::Named => Self::start_named_tunnel(cfg).await,
+            TunnelMode::Tailscale => Self::start_tailscale_tunnel(cfg).await,
+        }
+    }
+
+    async fn start_tailscale_tunnel(cfg: &ServerConfig) -> Result<Self> {
+        let ts = tailscale::detect_tailscale(&cfg.tailscale_bin).await?;
+        info!(
+            "Tailscale active: ipv4={}, magic_dns={:?}",
+            ts.ipv4, ts.magic_dns
+        );
+
+        if cfg.tailscale_serve {
+            tailscale::start_tailscale_serve(&cfg.tailscale_bin, cfg.port).await?;
+            let dns = ts.magic_dns.clone().unwrap_or_else(|| ts.ipv4.clone());
+            let public_http_url = format!("https://{dns}");
+            let public_ws_url = format!("wss://{dns}/ws");
+            info!("Tailscale Serve HTTPS/WSS active: {public_ws_url}");
+            Ok(Self {
+                child: None,
+                tailscale_serve_bin: Some(cfg.tailscale_bin.clone()),
+                public_http_url: Some(public_http_url),
+                public_ws_url: Some(public_ws_url),
+                tailscale_ip: Some(ts.ipv4.clone()),
+                tailscale_dns: ts.magic_dns,
+                tailscale_alt_ws_url: Some(format!("ws://{}:{}/ws", ts.ipv4, cfg.port)),
+            })
+        } else {
+            let direct_ws = format!("ws://{}:{}/ws", ts.ipv4, cfg.port);
+            let dns_ws = ts
+                .magic_dns
+                .as_deref()
+                .map(|d| format!("ws://{d}:{}/ws", cfg.port));
+            info!("Tailscale Direct P2P (WireGuard) ready: {direct_ws}");
+            Ok(Self {
+                child: None,
+                tailscale_serve_bin: None,
+                public_http_url: None,
+                public_ws_url: Some(direct_ws),
+                tailscale_ip: Some(ts.ipv4),
+                tailscale_dns: ts.magic_dns,
+                tailscale_alt_ws_url: dns_ws,
+            })
         }
     }
 
@@ -119,8 +170,12 @@ impl TunnelGuard {
 
         Ok(Self {
             child: Some(child),
+            tailscale_serve_bin: None,
             public_http_url: Some(public_http_url),
             public_ws_url: Some(public_ws_url),
+            tailscale_ip: None,
+            tailscale_dns: None,
+            tailscale_alt_ws_url: None,
         })
     }
 
@@ -187,12 +242,19 @@ impl TunnelGuard {
 
         Ok(Self {
             child: Some(child),
+            tailscale_serve_bin: None,
             public_http_url,
             public_ws_url,
+            tailscale_ip: None,
+            tailscale_dns: None,
+            tailscale_alt_ws_url: None,
         })
     }
 
     pub async fn shutdown(&mut self) {
+        if let Some(bin) = self.tailscale_serve_bin.take() {
+            tailscale::stop_tailscale_serve(&bin).await;
+        }
         if let Some(mut child) = self.child.take() {
             info!("Stopping cloudflared tunnel process...");
             let _ = child.kill().await;

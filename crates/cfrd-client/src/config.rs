@@ -9,11 +9,20 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ConnectionMode {
+    #[default]
+    Cloudflare,
+    Tailscale,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedServerProfile {
     pub id: String,
     pub name: String,
     pub server_url: String,
+    #[serde(default)]
+    pub connection_mode: ConnectionMode,
     #[serde(default)]
     pub cf_access_client_id: String,
     #[serde(default)]
@@ -29,6 +38,7 @@ impl SavedServerProfile {
             id: "default-primary".to_string(),
             name: "Server Ubuntu".to_string(),
             server_url: String::new(),
+            connection_mode: ConnectionMode::Cloudflare,
             cf_access_client_id: String::new(),
             codec: VideoCodec::H264,
             quality: 68,
@@ -43,6 +53,8 @@ pub struct ClientProfile {
     #[serde(default)]
     pub profile_version: u8,
     pub server_url: String,
+    #[serde(default)]
+    pub connection_mode: ConnectionMode,
     pub cf_access_client_id: String,
     #[serde(default)]
     pub codec: VideoCodec,
@@ -69,6 +81,7 @@ impl Default for ClientProfile {
         Self {
             profile_version: CURRENT_PROFILE_VERSION,
             server_url: primary.server_url.clone(),
+            connection_mode: ConnectionMode::Cloudflare,
             cf_access_client_id: String::new(),
             codec: VideoCodec::H264,
             quality: 68,
@@ -107,6 +120,7 @@ impl ClientProfile {
     pub fn select_profile(&mut self, id: &str) {
         if let Some(p) = self.saved_profiles.iter().find(|p| p.id == id).cloned() {
             self.server_url = p.server_url;
+            self.connection_mode = p.connection_mode;
             self.cf_access_client_id = p.cf_access_client_id;
             self.codec = p.codec;
             self.quality = p.quality;
@@ -140,6 +154,7 @@ impl ClientProfile {
             {
                 existing.name = final_name;
                 existing.server_url = self.server_url.trim().to_string();
+                existing.connection_mode = self.connection_mode;
                 existing.cf_access_client_id = self.cf_access_client_id.trim().to_string();
                 existing.codec = self.codec;
                 existing.quality = self.quality;
@@ -161,6 +176,7 @@ impl ClientProfile {
             id: new_id.clone(),
             name: final_name,
             server_url: self.server_url.trim().to_string(),
+            connection_mode: self.connection_mode,
             cf_access_client_id: self.cf_access_client_id.trim().to_string(),
             codec: self.codec,
             quality: self.quality,
@@ -174,7 +190,10 @@ impl ClientProfile {
 
     pub fn create_blank_profile(&mut self) {
         self.active_profile_id = None;
-        self.server_url = "https://".to_string();
+        self.server_url = match self.connection_mode {
+            ConnectionMode::Cloudflare => "https://".to_string(),
+            ConnectionMode::Tailscale => String::new(),
+        };
         self.cf_access_client_id.clear();
     }
 
@@ -224,6 +243,7 @@ impl ClientProfile {
                 id: "default-primary".to_string(),
                 name: "Server Ubuntu".to_string(),
                 server_url: profile.server_url.clone(),
+                connection_mode: profile.connection_mode,
                 cf_access_client_id: profile.cf_access_client_id.clone(),
                 codec: profile.codec,
                 quality: profile.quality,

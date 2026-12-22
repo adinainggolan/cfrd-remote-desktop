@@ -157,6 +157,8 @@ enum DecodeJob {
 }
 
 /// Normalize user-entered URL into a valid WebSocket URL (`wss://.../ws` or `ws://.../ws`).
+/// Supports Cloudflare Tunnel domains (`https://`, `wss://`, bare domain), Tailscale CGNAT IPs
+/// (`100.64.0.0/10`, defaulting to `:8443`), Tailscale MagicDNS (`*.ts.net`), and local LAN IPs.
 pub fn normalize_ws_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -171,14 +173,40 @@ pub fn normalize_ws_url(raw: &str) -> Result<String> {
         format!("ws://{rest}")
     } else if trimmed.contains("://") {
         bail!("Skema URL tidak didukung (harus ws://, wss://, http://, atau https://)");
-    } else if trimmed.starts_with("127.0.0.1")
-        || trimmed.starts_with("localhost")
-        || trimmed.starts_with("192.168.")
-        || trimmed.starts_with("10.")
-    {
-        format!("ws://{trimmed}")
     } else {
-        format!("wss://{trimmed}")
+        let host_port = trimmed.split('/').next().unwrap_or(trimmed);
+        let (host_only, has_port) = match host_port.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') && p.parse::<u16>().is_ok() => (h, true),
+            _ => (host_port, false),
+        };
+
+        if crate::tailscale::is_tailscale_ipv4(host_only) {
+            if has_port {
+                format!("ws://{trimmed}")
+            } else {
+                let path = trimmed.strip_prefix(host_port).unwrap_or("");
+                format!("ws://{host_only}:8443{path}")
+            }
+        } else if crate::tailscale::is_tailscale_magic_dns(host_only) {
+            if has_port {
+                format!("ws://{trimmed}")
+            } else {
+                format!("wss://{trimmed}")
+            }
+        } else if trimmed.starts_with("127.0.0.1")
+            || trimmed.starts_with("localhost")
+            || trimmed.starts_with("192.168.")
+            || trimmed.starts_with("10.")
+        {
+            if has_port {
+                format!("ws://{trimmed}")
+            } else {
+                let path = trimmed.strip_prefix(host_port).unwrap_or("");
+                format!("ws://{host_only}:8443{path}")
+            }
+        } else {
+            format!("wss://{trimmed}")
+        }
     };
 
     let mut parsed = url::Url::parse(&with_scheme)
@@ -1282,6 +1310,23 @@ mod tests {
         assert_eq!(
             normalize_ws_url("wss://remote.example.com/ws").unwrap(),
             "wss://remote.example.com/ws"
+        );
+        // Tailscale CGNAT IPs & MagicDNS
+        assert_eq!(
+            normalize_ws_url("100.88.12.34").unwrap(),
+            "ws://100.88.12.34:8443/ws"
+        );
+        assert_eq!(
+            normalize_ws_url("100.88.12.34:9000").unwrap(),
+            "ws://100.88.12.34:9000/ws"
+        );
+        assert_eq!(
+            normalize_ws_url("ubuntu-dev.tail1234.ts.net:8443").unwrap(),
+            "ws://ubuntu-dev.tail1234.ts.net:8443/ws"
+        );
+        assert_eq!(
+            normalize_ws_url("ubuntu-dev.tail1234.ts.net").unwrap(),
+            "wss://ubuntu-dev.tail1234.ts.net/ws"
         );
         assert!(normalize_ws_url("ftp://remote.example.com").is_err());
         assert!(normalize_ws_url("file:///etc/passwd").is_err());

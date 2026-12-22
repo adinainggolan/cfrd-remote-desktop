@@ -17,7 +17,7 @@ async fn main() -> Result<()> {
         .with_target(false)
         .init();
 
-    let cfg = ServerConfig::parse();
+    let mut cfg = ServerConfig::parse();
 
     let password = match cfg.password.clone() {
         Some(p) if !p.trim().is_empty() => p,
@@ -32,7 +32,18 @@ async fn main() -> Result<()> {
     }
     .clamped();
 
-    // 1. Bind local TCP listener first so cloudflared can immediately connect to it
+    // If Tailscale Direct P2P mode is selected and --bind is still loopback, bind directly
+    // to the host's Tailscale IPv4 (100.64.0.0/10) so only tailnet peers can connect (zero LAN leak).
+    if cfg.tunnel == TunnelMode::Tailscale && !cfg.tailscale_serve && cfg.bind == "127.0.0.1" {
+        let ts = cfrd_server::tailscale::detect_tailscale(&cfg.tailscale_bin).await?;
+        info!(
+            "Tailscale Direct P2P: binding WebSocket listener directly to Tailscale IP {}",
+            ts.ipv4
+        );
+        cfg.bind = ts.ipv4;
+    }
+
+    // 1. Bind local TCP listener first so cloudflared / tailscale serve can immediately connect to it
     let bind_addr = format!("{}:{}", cfg.bind, cfg.port);
     let listener = TcpListener::bind(&bind_addr)
         .await
@@ -85,6 +96,8 @@ fn print_startup_banner(
     let tunnel_label = match cfg.tunnel {
         TunnelMode::Quick => "Cloudflare Quick Tunnel (TryCloudflare)",
         TunnelMode::Named => "Cloudflare Named Tunnel (Token)",
+        TunnelMode::Tailscale if cfg.tailscale_serve => "Tailscale Serve (HTTPS / WSS)",
+        TunnelMode::Tailscale => "Tailscale Direct P2P (WireGuard Mesh)",
         TunnelMode::None => "Disabled (Local / External Tunnel)",
     };
 
@@ -103,11 +116,17 @@ fn print_startup_banner(
 
     println!();
     println!("==================================================================");
-    println!("  CFRD - Rust Remote Desktop Server ({host_os} + Cloudflare Tunnel)");
+    println!("  CFRD v{} - Rust Remote Desktop Server ({host_os})", env!("CARGO_PKG_VERSION"));
     println!("==================================================================");
     println!("  Display Backend : {backend_name}");
     println!("  Tunnel Mode     : {tunnel_label}");
     println!("  Local Address   : ws://{}:{}/ws", cfg.bind, cfg.port);
+    if let Some(ts_ip) = &tunnel.tailscale_ip {
+        println!("  Tailscale IP    : {ts_ip}");
+    }
+    if let Some(ts_dns) = &tunnel.tailscale_dns {
+        println!("  Tailscale DNS   : {ts_dns}");
+    }
     if let Some(http_url) = &tunnel.public_http_url {
         println!("  Public HTTPS    : {http_url}");
     }
@@ -116,10 +135,13 @@ fn print_startup_banner(
         .unwrap_or(false);
     let display_pw = if hide_pw { "<hidden (CFRD_HIDE_PASSWORD_LOG=1)>" } else { password };
     println!("  Client URL      : {connect_url}");
+    if let Some(alt_url) = &tunnel.tailscale_alt_ws_url {
+        println!("  Tailscale Alt   : {alt_url}");
+    }
     println!("  Password        : {display_pw}");
     println!("==================================================================");
     println!("  Buka CFRD Client (Windows/macOS/Ubuntu/Android), masukkan URL & Password.");
-    println!("  Tekan Ctrl+C untuk menghentikan server dan Cloudflare Tunnel.");
+    println!("  Tekan Ctrl+C untuk menghentikan server dan tunnel.");
     println!("==================================================================");
     println!();
 }
