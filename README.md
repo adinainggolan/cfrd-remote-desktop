@@ -1,6 +1,6 @@
 # CFRD — Cloudflare Remote Desktop (Rust)
 
-[![Support via PayPal](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/prp1402)
+[![Support me on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/adinainggolan) [![Support via PayPal](https://img.shields.io/badge/Support%20via-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/prp1402)
 
 Aplikasi Remote Desktop **Multi-Platform** (Server & Client) berbasis **Rust** yang memanfaatkan **Cloudflare Tunnel** (`cloudflared`) sebagai jalur komunikasi terenkripsi (`wss://`) tanpa perlu port forwarding, IP publik, atau VPN.
 
@@ -146,8 +146,9 @@ chmod +x ./cfrd-server-macos-universal
 
 ## ☕ Support / Donasi
 
-Jika **CFRD** membantu pekerjaan atau proyek Anda, Anda bisa mendukung pengembangan selanjutnya lewat PayPal:
+Jika **CFRD** membantu pekerjaan atau proyek Anda, Anda bisa mendukung pengembangan selanjutnya lewat **Ko-fi** atau **PayPal**:
 
-[![Buy Me a Coffee via PayPal](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/prp1402)
+[![Support me on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/adinainggolan) [![Support via PayPal](https://img.shields.io/badge/Support%20via-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/prp1402)
 
-https://paypal.me/prp1402
+- Ko-fi: https://ko-fi.com/adinainggolan
+- PayPal: https://paypal.me/prp1402
