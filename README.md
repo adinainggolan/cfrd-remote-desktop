@@ -2,7 +2,7 @@
 
 # CFRD — Cloudflare Remote Desktop (Rust)
 
-**Language:** **English** | [Bahasa Indonesia](README.id.md)
+**Language:** **English** | [Bahasa Indonesia](README.id.md)  •  **User Manual:** [English](docs/USER_MANUAL.md) | [Bahasa Indonesia](docs/USER_MANUAL.id.md)
 
 [![Release](https://img.shields.io/github/v/release/adinainggolan/cfrd-remote-desktop?style=for-the-badge&color=22C55E)](https://github.com/adinainggolan/cfrd-remote-desktop/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3B82F6?style=for-the-badge)](LICENSE)
@@ -322,6 +322,7 @@ All platforms are also built and published automatically on every `v*` git tag v
 - [`android/`](android) — Manifest & launcher icon for the **CFRD Client** APK (`com.cfrd.remote`).
 - [`android-server/`](android-server) — Manifest, Accessibility service config, and pure Android SDK Java sources for the **CFRD Server** APK (`com.cfrd.server`).
 - [`macos/`](macos) — `Info.plist` & app icon assets for `CFRD Remote.app` and `.dmg`.
+- [`docs/`](docs) — Complete User Manuals ([English](docs/USER_MANUAL.md) / [Bahasa Indonesia](docs/USER_MANUAL.id.md)) & release banner.
 - [`scripts/`](scripts) — Reproducible build & safe-restart scripts for all platforms.
 
 ---
