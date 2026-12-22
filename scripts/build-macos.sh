@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build & package CFRD Client for macOS (.app bundle + .dmg + .zip).
+# Build & package CFRD Client (.app + .dmg + .zip) AND CFRD Server for macOS.
 # Run this script on macOS (Apple Silicon M1-M4 or Intel).
 #
 # Usage:
 #   ./scripts/build-macos.sh            # build for current Mac architecture
 #   ./scripts/build-macos.sh arm64      # build Apple Silicon (M1/M2/M3/M4)
 #   ./scripts/build-macos.sh x86_64     # build Intel Mac
-#   ./scripts/build-macos.sh universal  # build Universal binary (arm64 + x86_64)
+#   ./scripts/build-macos.sh universal  # build Universal binaries (arm64 + x86_64)
 
 if [ "$(uname -s)" != "Darwin" ]; then
-    echo "ERROR: Script ini harus dijalankan di macOS (atau lewat GitHub Actions runner macos-14)." >&2
+    echo "ERROR: Script ini harus dijalankan di macOS (atau lewat GitHub Actions runner macos-latest)." >&2
     exit 1
 fi
 
@@ -26,13 +26,14 @@ mkdir -p dist
 
 build_target() {
     local target="$1"
-    echo "==> Building cfrd-client for ${target}..."
+    echo "==> Building cfrd-client & cfrd-server for ${target}..."
     rustup target add "$target" >/dev/null 2>&1 || true
-    cargo build --release -p cfrd-client --target "$target"
+    cargo build --release -p cfrd-client -p cfrd-server --target "$target"
 }
 
 ARCH_TAG=""
-BIN_PATH=""
+CLIENT_BIN=""
+SERVER_BIN=""
 
 case "$MODE" in
     native)
@@ -45,19 +46,22 @@ case "$MODE" in
             TARGET="x86_64-apple-darwin"
         fi
         build_target "$TARGET"
-        BIN_PATH="target/${TARGET}/release/cfrd-client"
+        CLIENT_BIN="target/${TARGET}/release/cfrd-client"
+        SERVER_BIN="target/${TARGET}/release/cfrd-server"
         ;;
     arm64|aarch64)
         ARCH_TAG="arm64"
         TARGET="aarch64-apple-darwin"
         build_target "$TARGET"
-        BIN_PATH="target/${TARGET}/release/cfrd-client"
+        CLIENT_BIN="target/${TARGET}/release/cfrd-client"
+        SERVER_BIN="target/${TARGET}/release/cfrd-server"
         ;;
     x86_64|intel)
         ARCH_TAG="x86_64"
         TARGET="x86_64-apple-darwin"
         build_target "$TARGET"
-        BIN_PATH="target/${TARGET}/release/cfrd-client"
+        CLIENT_BIN="target/${TARGET}/release/cfrd-client"
+        SERVER_BIN="target/${TARGET}/release/cfrd-server"
         ;;
     universal)
         ARCH_TAG="universal"
@@ -68,7 +72,12 @@ case "$MODE" in
             target/aarch64-apple-darwin/release/cfrd-client \
             target/x86_64-apple-darwin/release/cfrd-client \
             -output target/universal-apple-darwin/release/cfrd-client
-        BIN_PATH="target/universal-apple-darwin/release/cfrd-client"
+        lipo -create \
+            target/aarch64-apple-darwin/release/cfrd-server \
+            target/x86_64-apple-darwin/release/cfrd-server \
+            -output target/universal-apple-darwin/release/cfrd-server
+        CLIENT_BIN="target/universal-apple-darwin/release/cfrd-client"
+        SERVER_BIN="target/universal-apple-darwin/release/cfrd-server"
         ;;
     *)
         echo "Mode tidak dikenal: $MODE (gunakan: native | arm64 | x86_64 | universal)" >&2
@@ -76,14 +85,21 @@ case "$MODE" in
         ;;
 esac
 
+# Copy & ad-hoc sign macOS server binary
+SERVER_OUT="dist/cfrd-server-macos-${ARCH_TAG}"
+cp "$SERVER_BIN" "$SERVER_OUT"
+chmod +x "$SERVER_OUT"
+if command -v codesign >/dev/null 2>&1; then
+    codesign --force --sign - "$SERVER_OUT"
+fi
+
 echo "==> Packaging ${APP_DIR}..."
 rm -rf "$APP_DIR"
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
-cp "$BIN_PATH" "${APP_DIR}/Contents/MacOS/cfrd-client"
+cp "$CLIENT_BIN" "${APP_DIR}/Contents/MacOS/cfrd-client"
 chmod +x "${APP_DIR}/Contents/MacOS/cfrd-client"
 cp macos/Info.plist "${APP_DIR}/Contents/Info.plist"
 
-# Build macOS .icns icon from 512x512 PNG using native sips + iconutil
 if [ -f "macos/AppIcon.png" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
     WORK_ICON="$(mktemp -d)"
     ICONSET="${WORK_ICON}/AppIcon.iconset"
@@ -100,7 +116,6 @@ if [ -f "macos/AppIcon.png" ] && command -v sips >/dev/null 2>&1 && command -v i
     rm -rf "$WORK_ICON"
 fi
 
-# Ad-hoc code sign (required on Apple Silicon macOS)
 if command -v codesign >/dev/null 2>&1; then
     codesign --force --deep --sign - "$APP_DIR"
 fi
@@ -123,5 +138,5 @@ if command -v hdiutil >/dev/null 2>&1; then
     rm -rf "$DMG_STAGE"
 fi
 
-echo "==> Done! macOS artifacts ready:"
-ls -lh "$ZIP_OUT" "$DMG_OUT" 2>/dev/null || ls -lh "$ZIP_OUT"
+echo "==> Done! macOS Client & Server artifacts ready:"
+ls -lh "$ZIP_OUT" "$DMG_OUT" "$SERVER_OUT" 2>/dev/null || ls -lh "$ZIP_OUT" "$SERVER_OUT"

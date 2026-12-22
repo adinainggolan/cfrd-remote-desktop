@@ -33,12 +33,16 @@ pub enum TunnelMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum BackendChoice {
-    /// Automatically detect Wayland (Portal + PipeWire) or X11
+    /// Automatically detect the native display backend (Wayland/X11 on Linux, Win32 on Windows, CoreGraphics on macOS)
     Auto,
-    /// Wayland desktop via xdg-desktop-portal RemoteDesktop + PipeWire/GStreamer
+    /// Wayland desktop via xdg-desktop-portal RemoteDesktop + PipeWire/GStreamer (Linux)
     Wayland,
-    /// X11 desktop via pure-Rust x11rb GetImage + XTest
+    /// X11 desktop via pure-Rust x11rb GetImage + XTest (Linux)
     X11,
+    /// Windows desktop via Win32 GDI capture + SendInput (Windows)
+    Windows,
+    /// macOS desktop via CoreGraphics screen capture + CGEventPost (macOS)
+    Macos,
     /// Synthetic test screen (useful for headless testing without a display)
     Dummy,
 }
@@ -46,7 +50,7 @@ pub enum BackendChoice {
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "cfrd-server",
-    about = "Ubuntu Remote Desktop Server over Cloudflare Tunnel (Rust)",
+    about = "Cross-Platform Remote Desktop Server (Ubuntu / Windows / macOS) over Cloudflare Tunnel (Rust)",
     version
 )]
 pub struct ServerConfig {

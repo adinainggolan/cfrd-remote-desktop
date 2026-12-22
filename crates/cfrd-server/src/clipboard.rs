@@ -1,12 +1,19 @@
-use std::process::Stdio;
-use std::time::Duration;
+use anyhow::{bail, Result};
 
-use anyhow::{bail, Context, Result};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::process::Stdio;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::Duration;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use anyhow::Context;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tokio::io::AsyncWriteExt;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tokio::process::Command;
 
 pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024; // 1 MiB text cap
 
+#[cfg(target_os = "linux")]
 fn is_wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
         || std::env::var("XDG_SESSION_TYPE")
@@ -14,6 +21,7 @@ fn is_wayland() -> bool {
             .unwrap_or(false)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn run_read_cmd(program: &str, args: &[&str]) -> Option<String> {
     let fut = Command::new(program)
         .args(args)
@@ -35,24 +43,7 @@ async fn run_read_cmd(program: &str, args: &[&str]) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
-/// Read current UTF-8 text from the Ubuntu clipboard (Wayland `wl-paste` or X11 `xclip`/`xsel`).
-pub async fn read_clipboard_text() -> Option<String> {
-    if is_wayland() {
-        if let Some(text) =
-            run_read_cmd("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"]).await
-        {
-            return Some(text);
-        }
-        if let Some(text) = run_read_cmd("wl-paste", &["--no-newline"]).await {
-            return Some(text);
-        }
-    }
-    if let Some(text) = run_read_cmd("xclip", &["-selection", "clipboard", "-o"]).await {
-        return Some(text);
-    }
-    run_read_cmd("xsel", &["--clipboard", "--output"]).await
-}
-
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn run_write_cmd(program: &str, args: &[&str], bytes: &[u8]) -> Result<()> {
     let mut child = Command::new(program)
         .args(args)
@@ -67,39 +58,179 @@ async fn run_write_cmd(program: &str, args: &[&str], bytes: &[u8]) -> Result<()>
         stdin.shutdown().await?;
     }
 
-    // `wl-copy` forks into background immediately to serve Wayland paste requests,
-    // so the parent exits in a few ms. Timeout cleanly just in case an X11 helper lingers.
     let _ = tokio::time::timeout(Duration::from_millis(800), child.wait()).await;
     Ok(())
 }
 
-/// Write UTF-8 text to the Ubuntu clipboard (Wayland `wl-copy` or X11 `xclip`/`xsel`).
+/// Read current UTF-8 text from the host OS clipboard (Ubuntu / Windows / macOS).
+pub async fn read_clipboard_text() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if is_wayland() {
+            if let Some(text) = run_read_cmd(
+                "wl-paste",
+                &["--no-newline", "--type", "text/plain;charset=utf-8"],
+            )
+            .await
+            {
+                return Some(text);
+            }
+            if let Some(text) = run_read_cmd("wl-paste", &["--no-newline"]).await {
+                return Some(text);
+            }
+        }
+        if let Some(text) = run_read_cmd("xclip", &["-selection", "clipboard", "-o"]).await {
+            return Some(text);
+        }
+        run_read_cmd("xsel", &["--clipboard", "--output"]).await
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        run_read_cmd("pbpaste", &[]).await
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        tokio::task::spawn_blocking(read_windows_clipboard)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Write UTF-8 text to the host OS clipboard (Ubuntu / Windows / macOS).
 pub async fn write_clipboard_text(text: &str) -> Result<()> {
     let bytes = text.as_bytes();
     if bytes.len() > MAX_CLIPBOARD_BYTES {
         bail!("Clipboard text exceeds 1 MiB limit");
     }
 
-    if is_wayland() {
-        if run_write_cmd("wl-copy", &["--type", "text/plain;charset=utf-8"], bytes)
+    #[cfg(target_os = "linux")]
+    {
+        if is_wayland() {
+            if run_write_cmd("wl-copy", &["--type", "text/plain;charset=utf-8"], bytes)
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            if run_write_cmd("wl-copy", &[], bytes).await.is_ok() {
+                return Ok(());
+            }
+        }
+        if run_write_cmd("xclip", &["-selection", "clipboard", "-i"], bytes)
             .await
             .is_ok()
         {
             return Ok(());
         }
-        if run_write_cmd("wl-copy", &[], bytes).await.is_ok() {
-            return Ok(());
-        }
+        run_write_cmd("xsel", &["--clipboard", "--input"], bytes)
+            .await
+            .context("Tidak ditemukan utilitas clipboard Linux (wl-copy / xclip / xsel)")
     }
 
-    if run_write_cmd("xclip", &["-selection", "clipboard", "-i"], bytes)
-        .await
-        .is_ok()
+    #[cfg(target_os = "macos")]
     {
-        return Ok(());
+        run_write_cmd("pbcopy", &[], bytes)
+            .await
+            .context("Gagal menulis clipboard macOS (pbcopy)")
     }
 
-    run_write_cmd("xsel", &["--clipboard", "--input"], bytes)
-        .await
-        .context("Tidak ditemukan utilitas clipboard Ubuntu (wl-copy / xclip / xsel)")
+    #[cfg(target_os = "windows")]
+    {
+        let owned = text.to_string();
+        tokio::task::spawn_blocking(move || write_windows_clipboard(&owned))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        bail!("Clipboard tidak didukung di OS ini")
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_clipboard() -> Option<String> {
+    use std::ptr;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(ptr::null_mut()) == 0 {
+            return None;
+        }
+        let hdata = GetClipboardData(CF_UNICODETEXT);
+        let result = if !hdata.is_null() {
+            let ptr_u16 = GlobalLock(hdata) as *const u16;
+            if !ptr_u16.is_null() {
+                let mut len = 0usize;
+                let max_units = MAX_CLIPBOARD_BYTES / 2;
+                while len < max_units && *ptr_u16.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr_u16, len);
+                let text = String::from_utf16_lossy(slice);
+                GlobalUnlock(hdata);
+                if text.is_empty() { None } else { Some(text) }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        CloseClipboard();
+        result
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn write_windows_clipboard(text: &str) -> Result<()> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    const CF_UNICODETEXT: u32 = 13;
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let byte_len = wide.len() * 2;
+
+    unsafe {
+        if OpenClipboard(ptr::null_mut()) == 0 {
+            bail!("Win32 OpenClipboard failed");
+        }
+        EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            CloseClipboard();
+            bail!("Win32 GlobalAlloc failed");
+        }
+        let dst = GlobalLock(hmem) as *mut u16;
+        if dst.is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            bail!("Win32 GlobalLock failed");
+        }
+        ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        GlobalUnlock(hmem);
+        if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            bail!("Win32 SetClipboardData failed");
+        }
+        CloseClipboard();
+    }
+    Ok(())
 }

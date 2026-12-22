@@ -4,6 +4,10 @@ pub mod dummy;
 pub mod wayland;
 #[cfg(target_os = "linux")]
 pub mod x11;
+#[cfg(target_os = "windows")]
+pub mod windows;
+#[cfg(target_os = "macos")]
+pub mod macos;
 
 use std::sync::Arc;
 
@@ -26,8 +30,10 @@ pub async fn start_backend(
     choice: BackendChoice,
     locked_rx: watch::Receiver<bool>,
 ) -> Result<DisplayHandle> {
+    let _ = &locked_rx;
     match choice {
         BackendChoice::Dummy => dummy::start().await,
+
         #[cfg(target_os = "linux")]
         BackendChoice::Wayland => wayland::start(locked_rx).await,
         #[cfg(target_os = "linux")]
@@ -64,9 +70,21 @@ pub async fn start_backend(
                  Run inside an Ubuntu desktop session, set DISPLAY=:0, or use --backend dummy for testing."
             );
         }
-        #[cfg(not(target_os = "linux"))]
-        _ => {
-            warn!("Non-Linux host detected; falling back to dummy backend.");
+
+        #[cfg(target_os = "windows")]
+        BackendChoice::Auto | BackendChoice::Windows => {
+            info!("Initializing Windows native display backend (GDI + SendInput)...");
+            windows::start().await
+        }
+
+        #[cfg(target_os = "macos")]
+        BackendChoice::Auto | BackendChoice::Macos => {
+            info!("Initializing macOS native display backend (CoreGraphics + CGEventPost)...");
+            macos::start().await
+        }
+
+        other => {
+            warn!("Backend {other:?} is not supported on this OS; falling back to dummy backend.");
             dummy::start().await
         }
     }

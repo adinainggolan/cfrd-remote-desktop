@@ -1,8 +1,13 @@
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use anyhow::Context;
 use tokio::sync::watch;
-use tracing::{debug, info, warn};
+use tracing::info;
+#[cfg(target_os = "linux")]
+use tracing::{debug, warn};
 
 #[cfg(target_os = "linux")]
 use tokio::io::AsyncWriteExt;
@@ -11,16 +16,18 @@ use tokio::process::Command;
 #[cfg(target_os = "linux")]
 use zbus::zvariant::OwnedValue;
 
-/// Holds an active GNOME SessionManager idle/suspend inhibitor cookie until dropped or released.
+/// Holds an active OS idle/suspend inhibitor until dropped or released.
 pub struct IdleInhibitor {
     #[cfg(target_os = "linux")]
     conn: Option<zbus::Connection>,
     #[cfg(target_os = "linux")]
     cookie: Option<u32>,
+    #[cfg(target_os = "macos")]
+    caffeinate: Option<std::process::Child>,
 }
 
 impl IdleInhibitor {
-    /// Prevent GNOME from auto-locking or auto-suspending while remote desktop server is running.
+    /// Prevent OS from auto-locking or auto-suspending while remote desktop server is running.
     pub async fn acquire() -> Self {
         #[cfg(target_os = "linux")]
         {
@@ -55,7 +62,30 @@ impl IdleInhibitor {
                 cookie: None,
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::System::Power::{
+                SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+            };
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+            }
+            info!("Acquired Windows display/system idle inhibitor");
+            Self {}
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let pid = std::process::id().to_string();
+            let child = std::process::Command::new("caffeinate")
+                .args(["-d", "-i", "-w", &pid])
+                .spawn()
+                .ok();
+            if child.is_some() {
+                info!("Acquired macOS caffeinate idle inhibitor");
+            }
+            Self { caffeinate: child }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
             Self {}
         }
@@ -74,6 +104,18 @@ impl IdleInhibitor {
                 )
                 .await;
         }
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS};
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(mut child) = self.caffeinate.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -88,6 +130,7 @@ pub async fn spawn_lock_monitor() -> watch::Receiver<bool> {
         );
     }
 
+    #[allow(unused_variables)]
     let (tx, rx) = watch::channel(initial_status.locked);
 
     #[cfg(target_os = "linux")]
@@ -392,9 +435,29 @@ pub async fn lock_screen() -> Result<()> {
 
         bail!("Tidak dapat mengunci sesi Ubuntu secara otomatis.");
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
-        bail!("Lock session hanya didukung di Ubuntu/Linux.")
+        use windows_sys::Win32::System::Shutdown::LockWorkStation;
+        if unsafe { LockWorkStation() } != 0 {
+            return Ok(());
+        }
+        bail!("Gagal mengunci layar Windows (LockWorkStation).")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = tokio::process::Command::new("pmset")
+            .arg("displaysleepnow")
+            .status()
+            .await
+            .context("Failed to execute pmset displaysleepnow")?;
+        if status.success() {
+            return Ok(());
+        }
+        bail!("Gagal mengunci layar macOS.")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        bail!("Lock session tidak didukung di OS ini.")
     }
 }
 

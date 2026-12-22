@@ -98,11 +98,24 @@ impl RawI420Frame {
         }
     }
 
-    /// Fast BT.601 integer BGRA/BGRX -> planar I420 conversion (used by X11 backend).
+    /// Fast BT.601 integer BGRA/BGRX -> planar I420 conversion (used by X11 & Windows backends).
+    #[allow(dead_code)]
     pub fn from_bgra(frame_id: u64, width: u32, height: u32, bgra: &[u8]) -> Self {
+        Self::from_bgra_strided(frame_id, width, height, width as usize * 4, bgra)
+    }
+
+    /// Fast BT.601 integer BGRA/BGRX -> planar I420 conversion with arbitrary row stride
+    /// (supports macOS CGImage row padding, Windows DIB sections, and X11 GetImage).
+    #[allow(dead_code)]
+    pub fn from_bgra_strided(
+        frame_id: u64,
+        width: u32,
+        height: u32,
+        stride: usize,
+        bgra: &[u8],
+    ) -> Self {
         let w = (width & !1).max(2) as usize;
         let h = (height & !1).max(2) as usize;
-        let stride = width as usize * 4;
         let mut y_plane = vec![0u8; w * h];
         let mut u_plane = vec![128u8; (w / 2) * (h / 2)];
         let mut v_plane = vec![128u8; (w / 2) * (h / 2)];
@@ -110,6 +123,9 @@ impl RawI420Frame {
         for row in (0..h).step_by(2) {
             let r0 = row * stride;
             let r1 = (row + 1) * stride;
+            if r1 + w * 4 > bgra.len() {
+                break;
+            }
             let y0_off = row * w;
             let y1_off = (row + 1) * w;
             let uv_off = (row / 2) * (w / 2);

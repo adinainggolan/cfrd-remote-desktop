@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 
 use crate::clipboard;
 use crate::config::ClientProfile;
-use crate::input::{InputTranslator, TouchPointerMode};
+use crate::input::{InputTranslator, TouchPointerMode, TouchVisualKind};
 use crate::network::{
     spawn_network_session, ConnectParams, FrameQueue, FrameUpdate, NetworkCommand, NetworkEvent,
 };
@@ -82,7 +82,8 @@ pub struct CfrdApp {
     // Zoom & pan viewport state (pinch-to-zoom on Android + zoom buttons on all platforms)
     view_zoom: f32,
     view_pan: egui::Vec2,
-    right_click_fx: Option<(egui::Pos2, Instant)>,
+    touch_fx: Option<(egui::Pos2, TouchVisualKind, Instant)>,
+    long_press_charge: Option<(egui::Pos2, f32)>,
 
     // Platform hooks & mobile/touch virtual controls (Android + optional on desktop)
     hooks: PlatformHooks,
@@ -183,7 +184,8 @@ impl CfrdApp {
             input_translator: InputTranslator::default(),
             view_zoom: 1.0,
             view_pan: egui::Vec2::ZERO,
-            right_click_fx: None,
+            touch_fx: None,
+            long_press_charge: None,
             hooks,
             frame_text_edit_focused: false,
             was_text_edit_focused: false,
@@ -1997,24 +1999,90 @@ impl CfrdApp {
                         egui::Color32::WHITE,
                     );
 
-                    // Subtle visual ripple when Android long-press triggers Right Click
-                    if let Some((fx_pos, fx_time)) = self.right_click_fx {
+                    // Visual feedback for touchscreen gestures (tap / double-tap / right-click / long-press charge)
+                    if let Some((pos, prog)) = self.long_press_charge {
+                        let radius = 22.0_f32;
+                        let segs = 24usize;
+                        let max_seg = ((segs as f32) * prog).ceil() as usize;
+                        if max_seg >= 2 {
+                            let pts: Vec<egui::Pos2> = (0..=max_seg.min(segs))
+                                .map(|i| {
+                                    let angle = -std::f32::consts::FRAC_PI_2
+                                        + (i as f32 / segs as f32) * std::f32::consts::TAU;
+                                    egui::pos2(
+                                        pos.x + radius * angle.cos(),
+                                        pos.y + radius * angle.sin(),
+                                    )
+                                })
+                                .collect();
+                            painter.add(egui::Shape::line(
+                                pts,
+                                egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(244, 155, 50)),
+                            ));
+                        }
+                    }
+
+                    if let Some((fx_pos, kind, fx_time)) = self.touch_fx {
                         let age = fx_time.elapsed().as_secs_f32();
-                        if age < 0.35 {
-                            let t = age / 0.35;
-                            let radius = 10.0 + t * 18.0;
+                        let duration = match kind {
+                            TouchVisualKind::Tap => 0.22_f32,
+                            TouchVisualKind::DoubleTap => 0.30_f32,
+                            TouchVisualKind::RightClick => 0.35_f32,
+                        };
+                        if age < duration {
+                            let t = age / duration;
                             let alpha = ((1.0 - t) * 220.0) as u8;
-                            painter.circle_stroke(
-                                fx_pos,
-                                radius,
-                                egui::Stroke::new(
-                                    2.5_f32,
-                                    egui::Color32::from_rgba_unmultiplied(244, 155, 50, alpha),
-                                ),
-                            );
+                            match kind {
+                                TouchVisualKind::Tap => {
+                                    painter.circle_stroke(
+                                        fx_pos,
+                                        8.0_f32 + t * 14.0_f32,
+                                        egui::Stroke::new(
+                                            2.0_f32,
+                                            egui::Color32::from_rgba_unmultiplied(
+                                                90, 190, 255, alpha,
+                                            ),
+                                        ),
+                                    );
+                                }
+                                TouchVisualKind::DoubleTap => {
+                                    painter.circle_stroke(
+                                        fx_pos,
+                                        8.0_f32 + t * 16.0_f32,
+                                        egui::Stroke::new(
+                                            2.5_f32,
+                                            egui::Color32::from_rgba_unmultiplied(
+                                                80, 220, 180, alpha,
+                                            ),
+                                        ),
+                                    );
+                                    painter.circle_stroke(
+                                        fx_pos,
+                                        15.0_f32 + t * 18.0_f32,
+                                        egui::Stroke::new(
+                                            1.8_f32,
+                                            egui::Color32::from_rgba_unmultiplied(
+                                                80, 220, 180, alpha / 2,
+                                            ),
+                                        ),
+                                    );
+                                }
+                                TouchVisualKind::RightClick => {
+                                    painter.circle_stroke(
+                                        fx_pos,
+                                        10.0_f32 + t * 20.0_f32,
+                                        egui::Stroke::new(
+                                            2.8_f32,
+                                            egui::Color32::from_rgba_unmultiplied(
+                                                244, 155, 50, alpha,
+                                            ),
+                                        ),
+                                    );
+                                }
+                            }
                             ctx.request_repaint();
                         } else {
-                            self.right_click_fx = None;
+                            self.touch_fx = None;
                         }
                     }
                 } else {
@@ -2076,11 +2144,20 @@ impl CfrdApp {
                     }
                 }
 
-                if let Some(pos) = gesture.right_click_indicator {
-                    self.right_click_fx = Some((pos, Instant::now()));
+                self.long_press_charge = gesture.long_press_charge;
+                if let Some((pos, kind)) = gesture.visual_feedback {
+                    self.touch_fx = Some((pos, kind, Instant::now()));
                     ctx.request_repaint();
-                } else if gesture.pending_long_press {
-                    ctx.request_repaint_after(Duration::from_millis(50));
+                } else if gesture.pending_long_press || gesture.long_press_charge.is_some() {
+                    ctx.request_repaint_after(Duration::from_millis(30));
+                }
+
+                if gesture.toggle_keyboard {
+                    self.show_quick_type = !self.show_quick_type;
+                    if self.show_quick_type {
+                        self.focus_quick_type_next = true;
+                    }
+                    ctx.request_repaint();
                 }
 
                 if !events.is_empty() {

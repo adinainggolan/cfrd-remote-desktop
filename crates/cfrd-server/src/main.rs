@@ -52,10 +52,10 @@ async fn main() -> Result<()> {
     let locked_rx = session::spawn_lock_monitor().await;
     let mut idle_inhibitor = session::IdleInhibitor::acquire().await;
 
-    // 3. Initialize display capture & input backend (Wayland / X11 / Dummy)
+    // 3. Initialize display capture & input backend (Wayland/X11 / Windows / macOS / Dummy)
     let display = backend::start_backend(cfg.backend, locked_rx.clone())
         .await
-        .context("Failed to initialize Ubuntu display backend")?;
+        .context("Failed to initialize display backend")?;
     let backend_name = display.backend_name.clone();
 
     // 4. Start Cloudflare Tunnel (Quick / Named / None)
@@ -98,9 +98,17 @@ fn print_startup_banner(
         .as_deref()
         .unwrap_or("<Gunakan domain Named Tunnel Anda, mis. wss://remote.domain.com/ws>");
 
+    let host_os = if cfg!(target_os = "windows") {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else {
+        "Ubuntu/Linux"
+    };
+
     println!();
     println!("==================================================================");
-    println!("  CFRD - Rust Remote Desktop Server (Ubuntu + Cloudflare Tunnel)  ");
+    println!("  CFRD - Rust Remote Desktop Server ({host_os} + Cloudflare Tunnel)");
     println!("==================================================================");
     println!("  Display Backend : {backend_name}");
     println!("  Tunnel Mode     : {tunnel_label}");
@@ -111,7 +119,7 @@ fn print_startup_banner(
     println!("  Client URL      : {connect_url}");
     println!("  Password        : {password}");
     println!("==================================================================");
-    println!("  Buka cfrd-client.exe di Windows, masukkan Client URL & Password.");
+    println!("  Buka CFRD Client (Windows/macOS/Ubuntu/Android), masukkan URL & Password.");
     println!("  Tekan Ctrl+C untuk menghentikan server dan Cloudflare Tunnel.");
     println!("==================================================================");
     println!();

@@ -487,6 +487,7 @@ async fn run_session(
     // Step 4: Main non-blocking WebSocket I/O loop
     let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
     let mut last_btn_press: Option<(MouseButton, Instant)> = None;
+    let mut last_btn_release: Option<(MouseButton, Instant)> = None;
     let (upload_wire_tx, mut upload_wire_rx) = mpsc::channel::<Vec<u8>>(8);
     let mut upload_meta: HashMap<u64, (String, u64)> = HashMap::new(); // transfer_id -> (file_name, total)
     let mut active_downloads: HashMap<u64, ActiveDownload> = HashMap::new();
@@ -498,21 +499,31 @@ async fn run_session(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(NetworkCommand::Input(ev)) => {
-                        // Ensure synthetic touch taps (press + release queued in 0ms) have a brief
-                        // dwell time (~18ms) so Ubuntu Wayland/X11 gives them distinct compositor
-                        // timestamps and reliably triggers clicks & double-clicks.
+                        // Ensure synthetic touch taps (press + release queued back-to-back) have
+                        // realistic dwell (~22ms) and inter-click gap (~35ms) so Ubuntu Wayland,
+                        // Windows, and macOS reliably recognize clicks and double-clicks.
                         if let InputEvent::MouseButton { button, pressed } = &ev {
                             if *pressed {
+                                if let Some((prev_btn, released_at)) = last_btn_release {
+                                    if prev_btn == *button {
+                                        let gap = released_at.elapsed();
+                                        let min_gap = Duration::from_millis(35);
+                                        if gap < min_gap {
+                                            tokio::time::sleep(min_gap - gap).await;
+                                        }
+                                    }
+                                }
                                 last_btn_press = Some((*button, Instant::now()));
                             } else if let Some((prev_btn, pressed_at)) = last_btn_press {
                                 if prev_btn == *button {
                                     let elapsed = pressed_at.elapsed();
-                                    let min_dwell = Duration::from_millis(18);
+                                    let min_dwell = Duration::from_millis(22);
                                     if elapsed < min_dwell {
                                         tokio::time::sleep(min_dwell - elapsed).await;
                                     }
                                     last_btn_press = None;
                                 }
+                                last_btn_release = Some((*button, Instant::now()));
                             }
                         }
                         let msg = ClientMessage::Input(ev);

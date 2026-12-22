@@ -26,21 +26,23 @@ jobs:
             target/release/cfrd-server
             target/release/cfrd-client
 
-  build-windows-client:
+  build-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run client unit tests
-        run: cargo test -p cfrd-client
-      - name: Build cfrd-client.exe (Windows x86_64 native)
-        run: cargo build --release -p cfrd-client
+      - name: Run client & protocol unit tests
+        run: cargo test -p cfrd-protocol -p cfrd-client
+      - name: Build cfrd-client.exe & cfrd-server.exe (Windows x86_64 native)
+        run: cargo build --release -p cfrd-client -p cfrd-server
       - uses: actions/upload-artifact@v4
         with:
-          name: cfrd-client-windows-x86_64
-          path: target/release/cfrd-client.exe
+          name: cfrd-windows-x86_64
+          path: |
+            target/release/cfrd-client.exe
+            target/release/cfrd-server.exe
 
-  build-macos-client:
+  build-macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -49,16 +51,17 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Install NASM for x86_64 OpenH264 SIMD
         run: brew install nasm
-      - name: Run client unit tests
-        run: cargo test -p cfrd-client
-      - name: Build macOS Universal .app, .dmg & .zip (Apple Silicon + Intel)
+      - name: Run client & protocol unit tests
+        run: cargo test -p cfrd-protocol -p cfrd-client
+      - name: Build macOS Universal Client (.app/.dmg/.zip) & Server (Apple Silicon + Intel)
         run: ./scripts/build-macos.sh universal
       - uses: actions/upload-artifact@v4
         with:
-          name: cfrd-client-macos-universal
+          name: cfrd-macos-universal
           path: |
             dist/CFRD-macOS-universal.dmg
             dist/CFRD-macOS-universal.zip
+            dist/cfrd-server-macos-universal
 
   build-android-client:
     runs-on: ubuntu-latest

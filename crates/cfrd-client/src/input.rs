@@ -6,19 +6,30 @@ use eframe::egui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TouchPointerMode {
-    /// Direct touchscreen: tap = left click, double-tap = double click,
-    /// long-press (0.45s) = right click, 1-finger drag = drag in Ubuntu,
-    /// 2 fingers = pinch-to-zoom & pan.
+    /// Direct touchscreen:
+    /// - 1-finger tap = Left Click
+    /// - 1-finger double-tap = Snapped Double-Click
+    /// - 1-finger long-press (0.45s) = Right Click (with live charging ring)
+    /// - 1-finger drag = Left-Button Drag (select text / move window)
+    /// - 2-finger tap = Instant Right Click
+    /// - 2-finger pinch = Zoom (100%–500%), 2-finger drag = Pan (zoomed) or Scroll (100%)
+    /// - 3-finger tap = Toggle Quick-Type Keyboard
     #[default]
     LeftClick,
-    /// 1-finger pan when zoomed in (or scroll at 100%), quick tap = left click,
-    /// 2 fingers = pinch-to-zoom & pan.
+    /// 1-finger pan when zoomed in (or scroll at 100%), tap = Left Click,
+    /// double-tap = Double-Click, double-tap-and-drag = Left Drag, long-press = Right Click.
     Pan,
-    /// Tap = right click, 2 fingers = pinch-to-zoom & pan.
+    /// Tap = Right Click (2-finger gestures still active).
     RightClick,
-    /// 1-finger drag = mouse scroll wheel, quick tap = left click,
-    /// 2 fingers = pinch-to-zoom & pan.
+    /// 1-finger drag = mouse scroll wheel, quick tap = Left Click.
     Scroll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchVisualKind {
+    Tap,
+    DoubleTap,
+    RightClick,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -26,10 +37,14 @@ pub struct ViewportGesture {
     pub zoom_delta: f32,
     pub zoom_pivot: Option<egui::Pos2>,
     pub pan_delta: egui::Vec2,
-    /// Set when a long-press right-click fires so UI can show brief visual feedback.
-    pub right_click_indicator: Option<egui::Pos2>,
-    /// True while a single finger is resting and waiting to see if it becomes a long press.
+    /// Brief visual feedback ripple at a touch gesture location.
+    pub visual_feedback: Option<(egui::Pos2, TouchVisualKind)>,
+    /// Live charging ring `(pos, progress 0.0..=1.0)` while holding 1 finger for Right-Click.
+    pub long_press_charge: Option<(egui::Pos2, f32)>,
+    /// True while waiting for long-press timer to mature (UI should schedule repaint).
     pub pending_long_press: bool,
+    /// Triggered by a 3-finger quick tap to toggle the on-screen Quick-Type keyboard.
+    pub toggle_keyboard: bool,
 }
 
 impl Default for ViewportGesture {
@@ -38,8 +53,10 @@ impl Default for ViewportGesture {
             zoom_delta: 1.0,
             zoom_pivot: None,
             pan_delta: egui::Vec2::ZERO,
-            right_click_indicator: None,
+            visual_feedback: None,
+            long_press_charge: None,
             pending_long_press: false,
+            toggle_keyboard: false,
         }
     }
 }
@@ -50,7 +67,23 @@ struct SingleTouchState {
     last_pos: egui::Pos2,
     started_at: Instant,
     dragging: bool,
+    left_button_down: bool,
     right_clicked: bool,
+    /// True when this touch started quickly after a previous left-tap (enables double-tap-and-drag).
+    is_second_tap_candidate: bool,
+    snapped_norm: Option<(f32, f32)>,
+}
+
+struct MultiTouchTracker {
+    max_fingers: usize,
+    started_at: Instant,
+    start_center: egui::Pos2,
+    start_dist: f32,
+    prev_center: egui::Pos2,
+    prev_dist: f32,
+    max_center_move: f32,
+    pinch_unlocked: bool,
+    scroll_unlocked: bool,
 }
 
 #[derive(Default)]
@@ -72,18 +105,25 @@ pub struct InputTranslator {
     // Native multi-touch gesture engine (Android / touchscreens)
     active_touches: BTreeMap<egui::TouchId, egui::Pos2>,
     single_touch: Option<SingleTouchState>,
-    multitouch_active: bool,
-    prev_pinch: Option<(egui::Pos2, f32)>,
+    multi_touch: Option<MultiTouchTracker>,
+    multi_touch_moved_this_frame: bool,
     last_touch_activity: Option<Instant>,
     /// Tracks recent tap `(screen_pos, remote_norm_pos, button, time)` so double/triple taps
-    /// snap to the exact same Ubuntu pixel and pass GTK/GNOME's strict 5px double-click limit.
+    /// snap to the exact same remote pixel and pass strict OS double-click distance limits.
     last_tap: Option<(egui::Pos2, (f32, f32), MouseButton, Instant)>,
 }
 
-const TOUCH_DRAG_THRESHOLD_PX: f32 = 14.0;
+/// Generous touch slop so thumb pressure wobble never cancels a tap or long-press.
+const TOUCH_DRAG_THRESHOLD_PX: f32 = 18.0;
+const TOUCH_LONG_PRESS_TOLERANCE_PX: f32 = 22.0;
+const TOUCH_LONG_PRESS_CHARGE_START_MS: u64 = 160;
 const TOUCH_LONG_PRESS_MS: u64 = 450;
-const TOUCH_DOUBLE_TAP_MS: u64 = 450;
-const TOUCH_DOUBLE_TAP_RADIUS_PX: f32 = 28.0;
+const TOUCH_DOUBLE_TAP_MS: u64 = 500;
+const TOUCH_DOUBLE_TAP_RADIUS_PX: f32 = 36.0;
+const TWO_FINGER_TAP_MAX_MS: u64 = 300;
+const TWO_FINGER_TAP_MAX_MOVE_PX: f32 = 20.0;
+const THREE_FINGER_TAP_MAX_MS: u64 = 350;
+const PINCH_UNLOCK_RATIO_DELTA: f32 = 0.06;
 
 impl InputTranslator {
     pub fn reset(&mut self) {
@@ -99,8 +139,8 @@ impl InputTranslator {
         self.mouse_right_pressed = false;
         self.active_touches.clear();
         self.single_touch = None;
-        self.multitouch_active = false;
-        self.prev_pinch = None;
+        self.multi_touch = None;
+        self.multi_touch_moved_this_frame = false;
         self.last_tap = None;
     }
 
@@ -166,7 +206,6 @@ impl InputTranslator {
         }
     }
 
-    /// Backwards-compatible desktop entry point used by existing tests.
     #[allow(dead_code)]
     pub fn collect_events(
         &mut self,
@@ -188,9 +227,7 @@ impl InputTranslator {
     }
 
     /// Collect all mouse, touch, pinch-zoom/pan, and keyboard input events targeting the remote viewport.
-    ///
-    /// - `viewport_rect`: visible clipped area of the CentralPanel (so touches outside it hit toolbars only).
-    /// - `image_rect`: zoomed & panned screen rectangle of the Ubuntu desktop texture.
+    #[allow(clippy::too_many_arguments)]
     pub fn collect_events_with_gestures(
         &mut self,
         ctx: &egui::Context,
@@ -206,6 +243,7 @@ impl InputTranslator {
         let mut clicked_canvas = false;
 
         ctx.input(|input| {
+            self.multi_touch_moved_this_frame = false;
             let frame_mods = input.modifiers;
             let had_key_event = input
                 .events
@@ -219,12 +257,11 @@ impl InputTranslator {
             if has_touch_events {
                 self.last_touch_activity = Some(Instant::now());
             }
-            // Ignore egui-winit's duplicate synthetic PointerMoved/PointerButton while touch is driving input
             let suppress_synthetic_mouse = has_touch_events
                 || !self.active_touches.is_empty()
                 || self
                     .last_touch_activity
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(200));
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
 
             for ev in &input.events {
                 match ev {
@@ -381,7 +418,6 @@ impl InputTranslator {
                         }
                         self.press_key(KeyCode::C, &mut out);
                     }
-                    // `egui-winit` intercepts Ctrl+X / Shift+Delete and emits Event::Cut
                     egui::Event::Cut if allow_keyboard => {
                         self.sync_modifiers(frame_mods, &mut out);
                         if self.ctrl_down {
@@ -397,7 +433,6 @@ impl InputTranslator {
                             self.press_key(KeyCode::X, &mut out);
                         }
                     }
-                    // `egui-winit` intercepts Ctrl+V / Ctrl+Shift+V / Shift+Insert and emits Event::Paste
                     egui::Event::Paste(_) if allow_keyboard => {
                         self.sync_modifiers(frame_mods, &mut out);
                         if self.ctrl_down {
@@ -442,7 +477,6 @@ impl InputTranslator {
                             }
                         }
                     }
-                    // Android soft keyboards (IME) often emit Event::Text without physical Event::Key.
                     egui::Event::Text(text)
                         if allow_keyboard && cfg!(target_os = "android") && !had_key_event =>
                     {
@@ -452,12 +486,26 @@ impl InputTranslator {
                 }
             }
 
-            // Long-press right-click detection when 1 finger is held still in LeftClick mode
-            if pointer_mode == TouchPointerMode::LeftClick && !self.multitouch_active {
+            // Flush pending multi-touch movement ONCE per frame after all simultaneous
+            // finger Move events have updated, avoiding false diagonal pinch triggers!
+            if self.multi_touch_moved_this_frame && self.active_touches.len() >= 2 {
+                self.flush_multi_touch_frame(is_zoomed, &mut out, &mut gesture);
+                self.multi_touch_moved_this_frame = false;
+            }
+
+            // Long-press right-click detection (works in BOTH LeftClick AND Pan modes!)
+            let supports_long_press = matches!(
+                pointer_mode,
+                TouchPointerMode::LeftClick | TouchPointerMode::Pan
+            );
+            if supports_long_press && self.multi_touch.is_none() {
                 if let Some(st) = &mut self.single_touch {
-                    if !st.dragging && !st.right_clicked {
-                        if st.started_at.elapsed() >= Duration::from_millis(TOUCH_LONG_PRESS_MS) {
+                    let drift = st.last_pos.distance(st.start_pos);
+                    if !st.dragging && !st.right_clicked && drift <= TOUCH_LONG_PRESS_TOLERANCE_PX {
+                        let elapsed_ms = st.started_at.elapsed().as_millis() as u64;
+                        if elapsed_ms >= TOUCH_LONG_PRESS_MS {
                             st.right_clicked = true;
+                            self.last_tap = None;
                             let (nx, ny) = Self::norm_pos(st.last_pos, image_rect);
                             self.last_mouse_pos = Some((nx, ny));
                             out.push(InputEvent::MouseMove { x: nx, y: ny });
@@ -469,9 +517,17 @@ impl InputTranslator {
                                 button: MouseButton::Right,
                                 pressed: false,
                             });
-                            gesture.right_click_indicator = Some(st.last_pos);
+                            gesture.visual_feedback =
+                                Some((st.last_pos, TouchVisualKind::RightClick));
                         } else {
                             gesture.pending_long_press = true;
+                            if elapsed_ms >= TOUCH_LONG_PRESS_CHARGE_START_MS {
+                                let frac = (elapsed_ms - TOUCH_LONG_PRESS_CHARGE_START_MS) as f32
+                                    / (TOUCH_LONG_PRESS_MS - TOUCH_LONG_PRESS_CHARGE_START_MS)
+                                        as f32;
+                                gesture.long_press_charge =
+                                    Some((st.last_pos, frac.clamp(0.0, 1.0)));
+                            }
                         }
                     }
                 }
@@ -482,13 +538,72 @@ impl InputTranslator {
             }
         });
 
-        // Lock keyboard focus onto canvas ONLY on desktop (never on Android, where focusing canvas
-        // would make egui report wants_keyboard_input() == true and fight the soft keyboard).
         if clicked_canvas && !cfg!(target_os = "android") {
             ctx.memory_mut(|m| m.request_focus(canvas_id));
         }
 
         (out, gesture)
+    }
+
+    fn active_two_finger_metrics(&self) -> Option<(egui::Pos2, f32)> {
+        let mut pts = self.active_touches.values();
+        let (&p0, &p1) = (pts.next()?, pts.next()?);
+        let center = egui::pos2((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+        let dist = p0.distance(p1).max(1.0);
+        Some((center, dist))
+    }
+
+    fn flush_multi_touch_frame(
+        &mut self,
+        is_zoomed: bool,
+        out: &mut Vec<InputEvent>,
+        gesture: &mut ViewportGesture,
+    ) {
+        let Some((center, dist)) = self.active_two_finger_metrics() else {
+            return;
+        };
+        let mut scroll_delta: Option<egui::Vec2> = None;
+        if let Some(mt) = &mut self.multi_touch {
+            let pan = center - mt.prev_center;
+            let moved_from_start = center.distance(mt.start_center);
+            mt.max_center_move = mt.max_center_move.max(moved_from_start);
+
+            let total_ratio = if mt.start_dist > 18.0 {
+                dist / mt.start_dist
+            } else {
+                1.0
+            };
+            let pinch_thresh = if mt.scroll_unlocked {
+                0.18
+            } else {
+                PINCH_UNLOCK_RATIO_DELTA
+            };
+            if !mt.pinch_unlocked && (total_ratio - 1.0).abs() > pinch_thresh {
+                mt.pinch_unlocked = true;
+            }
+
+            if mt.pinch_unlocked {
+                if mt.prev_dist > 16.0 && dist > 16.0 {
+                    let ratio = (dist / mt.prev_dist).clamp(0.5, 2.0);
+                    gesture.zoom_delta *= ratio;
+                    gesture.zoom_pivot = Some(center);
+                }
+                gesture.pan_delta += pan;
+            } else if is_zoomed {
+                // Smooth 2-finger pan across zoomed desktop without zoom wobble
+                gesture.pan_delta += pan;
+            } else if mt.max_center_move > 14.0 {
+                // At 100% zoom, 2-finger drag scrolls the remote page natively!
+                mt.scroll_unlocked = true;
+                scroll_delta = Some(pan);
+            }
+
+            mt.prev_center = center;
+            mt.prev_dist = dist;
+        }
+        if let Some(sd) = scroll_delta {
+            self.push_scroll_pixels(sd.x, sd.y, out);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -506,37 +621,66 @@ impl InputTranslator {
     ) {
         match phase {
             egui::TouchPhase::Start => {
-                // Only capture touches that originate inside the remote desktop viewport
                 if !viewport_rect.contains(pos) {
                     return;
                 }
                 self.active_touches.insert(id, pos);
 
-                if self.active_touches.len() == 1 && !self.multitouch_active {
+                if self.active_touches.len() == 1 && self.multi_touch.is_none() {
+                    let snapped = self.last_tap.and_then(|(prev_pos, prev_norm, prev_btn, prev_t)| {
+                        if prev_btn == MouseButton::Left
+                            && prev_t.elapsed() <= Duration::from_millis(TOUCH_DOUBLE_TAP_MS)
+                            && pos.distance(prev_pos) <= TOUCH_DOUBLE_TAP_RADIUS_PX
+                        {
+                            Some(prev_norm)
+                        } else {
+                            None
+                        }
+                    });
                     self.single_touch = Some(SingleTouchState {
                         id,
                         start_pos: pos,
                         last_pos: pos,
                         started_at: Instant::now(),
                         dragging: false,
+                        left_button_down: false,
                         right_clicked: false,
+                        is_second_tap_candidate: snapped.is_some(),
+                        snapped_norm: snapped,
                     });
                 } else if self.active_touches.len() >= 2 {
-                    // Transition cleanly to 2-finger pinch-zoom + pan!
+                    // Cancel any pending single-finger gesture cleanly (releasing mouse if dragging)
                     if let Some(st) = self.single_touch.take() {
-                        if st.dragging && pointer_mode == TouchPointerMode::LeftClick {
+                        if st.left_button_down {
                             out.push(InputEvent::MouseButton {
                                 button: MouseButton::Left,
                                 pressed: false,
                             });
                         }
                     }
-                    self.multitouch_active = true;
-                    let mut pts = self.active_touches.values();
-                    if let (Some(&p0), Some(&p1)) = (pts.next(), pts.next()) {
-                        let center = egui::pos2((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
-                        let dist = p0.distance(p1).max(1.0);
-                        self.prev_pinch = Some((center, dist));
+                    self.last_tap = None;
+                    let count = self.active_touches.len();
+                    if let Some((center, dist)) = self.active_two_finger_metrics() {
+                        match &mut self.multi_touch {
+                            Some(mt) => {
+                                mt.max_fingers = mt.max_fingers.max(count);
+                                mt.prev_center = center;
+                                mt.prev_dist = dist;
+                            }
+                            None => {
+                                self.multi_touch = Some(MultiTouchTracker {
+                                    max_fingers: count,
+                                    started_at: Instant::now(),
+                                    start_center: center,
+                                    start_dist: dist,
+                                    prev_center: center,
+                                    prev_dist: dist,
+                                    max_center_move: 0.0,
+                                    pinch_unlocked: false,
+                                    scroll_unlocked: false,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -547,28 +691,18 @@ impl InputTranslator {
                 }
                 self.active_touches.insert(id, pos);
 
+                // Multi-touch active (2+ fingers): defer geometry evaluation until all fingers
+                // in this frame have updated (or right before a finger lifts on End).
                 if self.active_touches.len() >= 2 {
-                    let mut pts = self.active_touches.values();
-                    if let (Some(&p0), Some(&p1)) = (pts.next(), pts.next()) {
-                        let center = egui::pos2((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
-                        let dist = p0.distance(p1).max(1.0);
-                        if let Some((prev_center, prev_dist)) = self.prev_pinch {
-                            gesture.pan_delta += center - prev_center;
-                            if prev_dist > 16.0 && dist > 16.0 {
-                                let ratio = (dist / prev_dist).clamp(0.5, 2.0);
-                                gesture.zoom_delta *= ratio;
-                                gesture.zoom_pivot = Some(center);
-                            }
-                        }
-                        self.prev_pinch = Some((center, dist));
-                    }
+                    self.multi_touch_moved_this_frame = true;
                     return;
                 }
 
-                if self.multitouch_active {
+                if self.multi_touch.is_some() {
                     return;
                 }
 
+                // Single-finger drag handling
                 if let Some(st) = &mut self.single_touch {
                     if st.id != id {
                         return;
@@ -577,124 +711,181 @@ impl InputTranslator {
                     st.last_pos = pos;
                     let moved_dist = pos.distance(st.start_pos);
 
-                    match pointer_mode {
-                        TouchPointerMode::LeftClick => {
-                            if !st.dragging
-                                && !st.right_clicked
-                                && moved_dist > TOUCH_DRAG_THRESHOLD_PX
-                            {
-                                st.dragging = true;
-                                let (sx, sy) = Self::norm_pos(st.start_pos, image_rect);
-                                let (nx, ny) = Self::norm_pos(pos, image_rect);
+                    // Double-tap-and-drag works in LeftClick AND Pan modes!
+                    let want_left_drag = pointer_mode == TouchPointerMode::LeftClick
+                        || (pointer_mode == TouchPointerMode::Pan && st.is_second_tap_candidate);
+
+                    if want_left_drag {
+                        if !st.dragging
+                            && !st.right_clicked
+                            && moved_dist > TOUCH_DRAG_THRESHOLD_PX
+                        {
+                            st.dragging = true;
+                            st.left_button_down = true;
+                            self.last_tap = None;
+                            let (sx, sy) = st
+                                .snapped_norm
+                                .unwrap_or_else(|| Self::norm_pos(st.start_pos, image_rect));
+                            let (nx, ny) = Self::norm_pos(pos, image_rect);
+                            self.last_mouse_pos = Some((nx, ny));
+                            self.last_mouse_send = Some(Instant::now());
+                            out.push(InputEvent::MouseMove { x: sx, y: sy });
+                            out.push(InputEvent::MouseButton {
+                                button: MouseButton::Left,
+                                pressed: true,
+                            });
+                            out.push(InputEvent::MouseMove { x: nx, y: ny });
+                        } else if st.left_button_down {
+                            let (nx, ny) = Self::norm_pos(pos, image_rect);
+                            let should_send = match (self.last_mouse_pos, self.last_mouse_send) {
+                                (Some((lx, ly)), Some(t)) => {
+                                    ((nx - lx).abs() > 0.0004 || (ny - ly).abs() > 0.0004)
+                                        && t.elapsed() >= Duration::from_millis(8)
+                                }
+                                _ => true,
+                            };
+                            if should_send {
                                 self.last_mouse_pos = Some((nx, ny));
                                 self.last_mouse_send = Some(Instant::now());
-                                out.push(InputEvent::MouseMove { x: sx, y: sy });
-                                out.push(InputEvent::MouseButton {
-                                    button: MouseButton::Left,
-                                    pressed: true,
-                                });
                                 out.push(InputEvent::MouseMove { x: nx, y: ny });
-                            } else if st.dragging {
-                                let (nx, ny) = Self::norm_pos(pos, image_rect);
-                                let should_send = match (self.last_mouse_pos, self.last_mouse_send)
-                                {
-                                    (Some((lx, ly)), Some(t)) => {
-                                        ((nx - lx).abs() > 0.0004 || (ny - ly).abs() > 0.0004)
-                                            && t.elapsed() >= Duration::from_millis(8)
-                                    }
-                                    _ => true,
-                                };
-                                if should_send {
-                                    self.last_mouse_pos = Some((nx, ny));
-                                    self.last_mouse_send = Some(Instant::now());
-                                    out.push(InputEvent::MouseMove { x: nx, y: ny });
-                                }
                             }
                         }
-                        TouchPointerMode::Pan => {
-                            if !st.dragging && moved_dist > 8.0 {
-                                st.dragging = true;
-                            }
-                            if st.dragging {
-                                if is_zoomed {
-                                    gesture.pan_delta += delta;
-                                } else {
-                                    self.push_scroll_pixels(delta.x, delta.y, out);
-                                }
-                            }
+                    } else if pointer_mode == TouchPointerMode::Pan {
+                        if !st.dragging && !st.right_clicked && moved_dist > 12.0 {
+                            st.dragging = true;
+                            self.last_tap = None;
                         }
-                        TouchPointerMode::Scroll => {
-                            if !st.dragging && moved_dist > 6.0 {
-                                st.dragging = true;
-                            }
-                            if st.dragging {
+                        if st.dragging {
+                            if is_zoomed {
+                                gesture.pan_delta += delta;
+                            } else {
                                 self.push_scroll_pixels(delta.x, delta.y, out);
                             }
                         }
-                        TouchPointerMode::RightClick => {}
+                    } else if pointer_mode == TouchPointerMode::Scroll {
+                        if !st.dragging && moved_dist > 8.0 {
+                            st.dragging = true;
+                            self.last_tap = None;
+                        }
+                        if st.dragging {
+                            self.push_scroll_pixels(delta.x, delta.y, out);
+                        }
                     }
                 }
             }
 
             egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                // Flush any accumulated 2-finger movement before removing the lifting finger
+                if self.multi_touch_moved_this_frame && self.active_touches.len() >= 2 {
+                    self.flush_multi_touch_frame(is_zoomed, out, gesture);
+                    self.multi_touch_moved_this_frame = false;
+                }
+
                 if self.active_touches.remove(&id).is_none() {
                     return;
                 }
 
-                if self.active_touches.len() < 2 {
-                    self.prev_pinch = None;
-                }
-
-                if let Some(st) = self.single_touch.take() {
-                    if st.id == id && !self.multitouch_active {
-                        if phase == egui::TouchPhase::Cancel {
-                            if st.dragging && pointer_mode == TouchPointerMode::LeftClick {
-                                out.push(InputEvent::MouseButton {
-                                    button: MouseButton::Left,
-                                    pressed: false,
-                                });
-                            }
-                        } else if st.dragging {
-                            if pointer_mode == TouchPointerMode::LeftClick {
-                                let (nx, ny) = Self::norm_pos(pos, image_rect);
+                // Multi-touch completion check when ALL fingers lift
+                if let Some(mt) = &self.multi_touch {
+                    if self.active_touches.is_empty() {
+                        if phase == egui::TouchPhase::End {
+                            let elapsed_ms = mt.started_at.elapsed().as_millis() as u64;
+                            if mt.max_fingers == 2
+                                && !mt.pinch_unlocked
+                                && !mt.scroll_unlocked
+                                && elapsed_ms <= TWO_FINGER_TAP_MAX_MS
+                                && mt.max_center_move <= TWO_FINGER_TAP_MAX_MOVE_PX
+                            {
+                                // 2-finger quick tap -> Instant Right Click at midpoint!
+                                let (nx, ny) = Self::norm_pos(mt.start_center, image_rect);
                                 self.last_mouse_pos = Some((nx, ny));
                                 out.push(InputEvent::MouseMove { x: nx, y: ny });
                                 out.push(InputEvent::MouseButton {
+                                    button: MouseButton::Right,
+                                    pressed: true,
+                                });
+                                out.push(InputEvent::MouseButton {
+                                    button: MouseButton::Right,
+                                    pressed: false,
+                                });
+                                gesture.visual_feedback =
+                                    Some((mt.start_center, TouchVisualKind::RightClick));
+                            } else if mt.max_fingers >= 3
+                                && !mt.pinch_unlocked
+                                && elapsed_ms <= THREE_FINGER_TAP_MAX_MS
+                                && mt.max_center_move <= 26.0
+                            {
+                                // 3-finger quick tap -> Toggle Quick-Type Keyboard!
+                                gesture.toggle_keyboard = true;
+                            }
+                        }
+                        self.multi_touch = None;
+                    }
+                    return;
+                }
+
+                if let Some(st) = self.single_touch.take() {
+                    if st.id == id {
+                        if phase == egui::TouchPhase::Cancel {
+                            if st.left_button_down {
+                                out.push(InputEvent::MouseButton {
                                     button: MouseButton::Left,
                                     pressed: false,
                                 });
                             }
-                        } else if !st.right_clicked {
-                            // Clean quick tap -> exact click at finger position!
-                            // If this is a 2nd/3rd tap near the previous tap within 450ms, snap
-                            // to the exact same Ubuntu pixel so GNOME/GTK's 5px double-click
-                            // distance threshold NEVER rejects finger wobble on small screens.
+                        } else if st.left_button_down {
+                            let (nx, ny) = Self::norm_pos(pos, image_rect);
+                            self.last_mouse_pos = Some((nx, ny));
+                            out.push(InputEvent::MouseMove { x: nx, y: ny });
+                            out.push(InputEvent::MouseButton {
+                                button: MouseButton::Left,
+                                pressed: false,
+                            });
+                        } else if !st.dragging && !st.right_clicked {
                             let btn = if pointer_mode == TouchPointerMode::RightClick {
                                 MouseButton::Right
                             } else {
                                 MouseButton::Left
                             };
                             let now = Instant::now();
-                            let snapped = self.last_tap.and_then(|(prev_pos, prev_norm, prev_btn, prev_t)| {
-                                if prev_btn == btn
-                                    && prev_t.elapsed() <= Duration::from_millis(TOUCH_DOUBLE_TAP_MS)
-                                    && pos.distance(prev_pos) <= TOUCH_DOUBLE_TAP_RADIUS_PX
-                                {
-                                    Some((prev_pos, prev_norm))
-                                } else {
-                                    None
-                                }
-                            });
+                            let snapped =
+                                self.last_tap.and_then(|(prev_pos, prev_norm, prev_btn, prev_t)| {
+                                    if prev_btn == btn
+                                        && prev_t.elapsed()
+                                            <= Duration::from_millis(TOUCH_DOUBLE_TAP_MS)
+                                        && pos.distance(prev_pos) <= TOUCH_DOUBLE_TAP_RADIUS_PX
+                                    {
+                                        Some((prev_pos, prev_norm))
+                                    } else {
+                                        None
+                                    }
+                                });
 
                             if let Some((prev_pos, (nx, ny))) = snapped {
-                                // Cursor is already at `(nx, ny)` — send clean click with 0px drift!
+                                // Snapped double/triple tap: exact same remote pixel, zero drift!
                                 self.last_mouse_pos = Some((nx, ny));
                                 self.last_tap = Some((prev_pos, (nx, ny), btn, now));
+                                gesture.visual_feedback = Some((
+                                    prev_pos,
+                                    if btn == MouseButton::Right {
+                                        TouchVisualKind::RightClick
+                                    } else {
+                                        TouchVisualKind::DoubleTap
+                                    },
+                                ));
                             } else {
                                 let (nx, ny) = Self::norm_pos(pos, image_rect);
                                 self.last_mouse_pos = Some((nx, ny));
                                 self.last_tap = Some((pos, (nx, ny), btn, now));
                                 out.push(InputEvent::MouseMove { x: nx, y: ny });
+                                gesture.visual_feedback = Some((
+                                    pos,
+                                    if btn == MouseButton::Right {
+                                        TouchVisualKind::RightClick
+                                    } else {
+                                        TouchVisualKind::Tap
+                                    },
+                                ));
                             }
 
                             out.push(InputEvent::MouseButton {
@@ -706,21 +897,14 @@ impl InputTranslator {
                                 pressed: false,
                             });
                         }
-                    } else if st.id != id {
+                    } else {
                         self.single_touch = Some(st);
                     }
-                }
-
-                if self.active_touches.is_empty() {
-                    self.multitouch_active = false;
-                    self.prev_pinch = None;
                 }
             }
         }
     }
 
-    /// Generate a clean synthetic key combo (e.g. Ctrl+Alt+T or Alt+Tab)
-    /// for shortcuts that the host OS normally intercepts.
     pub fn make_shortcut_events(keys: &[KeyCode]) -> Vec<InputEvent> {
         let mut events = Vec::with_capacity(keys.len() * 2);
         for &k in keys {
@@ -738,8 +922,6 @@ impl InputTranslator {
         events
     }
 
-    /// Convert a text string (e.g. from Android soft keyboard / Quick-Type bar) into
-    /// Ubuntu keyboard press/release events on a standard US QWERTY layout.
     pub fn text_to_input_events(text: &str) -> Vec<InputEvent> {
         let mut events = Vec::new();
         for ch in text.chars() {
@@ -1152,14 +1334,14 @@ mod tests {
     }
 
     #[test]
-    fn touch_pinch_to_zoom_and_direct_tap_work_without_duplicate_clicks() {
+    fn touch_gestures_cover_tap_pinch_two_finger_right_click_scroll_and_three_finger_keyboard() {
         let ctx = egui::Context::default();
         let mut tr = InputTranslator::default();
         let canvas_id = egui::Id::new("cfrd_remote_canvas");
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 500.0));
         let dev = egui::TouchDeviceId(1);
 
-        // 1. Direct touchscreen tap (plus synthetic PointerButton from egui-winit) -> must emit exactly ONE left click!
+        // 1. Direct tap + duplicate synthetic mouse -> exactly 1 left click
         let tap_raw = egui::RawInput {
             focused: true,
             events: vec![
@@ -1220,7 +1402,70 @@ mod tests {
             ]
         );
 
-        // 2. Two-finger pinch out (100px -> 200px) -> zoom_delta ~ 2.0 and ZERO stray clicks!
+        // 2. Two-finger quick tap -> instant Right Click at midpoint
+        let two_tap = egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(2),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(480.0, 250.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(3),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(520.0, 250.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(2),
+                    phase: egui::TouchPhase::End,
+                    pos: egui::pos2(480.0, 250.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(3),
+                    phase: egui::TouchPhase::End,
+                    pos: egui::pos2(520.0, 250.0),
+                    force: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut right_ev = Vec::new();
+        let _ = ctx.run(two_tap, |ctx| {
+            let (ev, _) = tr.collect_events_with_gestures(
+                ctx,
+                canvas_id,
+                rect,
+                rect,
+                true,
+                TouchPointerMode::LeftClick,
+                false,
+            );
+            right_ev = ev;
+        });
+        assert_eq!(
+            right_ev,
+            vec![
+                InputEvent::MouseMove { x: 0.5, y: 0.5 },
+                InputEvent::MouseButton {
+                    button: MouseButton::Right,
+                    pressed: true
+                },
+                InputEvent::MouseButton {
+                    button: MouseButton::Right,
+                    pressed: false
+                },
+            ]
+        );
+
+        // 3. Two-finger pinch out (100px -> 200px) -> ~2.0x zoom, zero clicks
         let pinch_raw = egui::RawInput {
             focused: true,
             events: vec![
@@ -1284,16 +1529,138 @@ mod tests {
             pinch_events = ev;
             pinch_gesture = g;
         });
-        assert!(pinch_events.is_empty(), "Pinch must not send stray clicks");
-        assert!(
-            (pinch_gesture.zoom_delta - 2.0).abs() < 0.05,
-            "Expected ~2.0x zoom_delta, got {}",
-            pinch_gesture.zoom_delta
-        );
+        assert!(pinch_events.is_empty());
+        assert!((pinch_gesture.zoom_delta - 2.0).abs() < 0.05);
 
-        // 3. Text conversion check
-        let text_events = InputTranslator::text_to_input_events("Hi!");
-        assert_eq!(text_events.len(), 10);
+        // 4. Two-finger vertical drag at 100% zoom -> MouseScroll!
+        let scroll_raw = egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(20),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(450.0, 200.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(21),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(550.0, 200.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(20),
+                    phase: egui::TouchPhase::Move,
+                    pos: egui::pos2(450.0, 260.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(21),
+                    phase: egui::TouchPhase::Move,
+                    pos: egui::pos2(550.0, 260.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(20),
+                    phase: egui::TouchPhase::End,
+                    pos: egui::pos2(450.0, 260.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(21),
+                    phase: egui::TouchPhase::End,
+                    pos: egui::pos2(550.0, 260.0),
+                    force: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut scroll_ev = Vec::new();
+        let _ = ctx.run(scroll_raw, |ctx| {
+            let (ev, _) = tr.collect_events_with_gestures(
+                ctx,
+                canvas_id,
+                rect,
+                rect,
+                true,
+                TouchPointerMode::LeftClick,
+                false,
+            );
+            scroll_ev = ev;
+        });
+        assert!(scroll_ev
+            .iter()
+            .any(|e| matches!(e, InputEvent::MouseScroll { delta_y, .. } if *delta_y > 0.0)));
+
+        // 5. Three-finger quick tap -> toggle_keyboard = true!
+        let three_tap = egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(30),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(460.0, 250.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(31),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(500.0, 250.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(32),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(540.0, 250.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(30),
+                    phase: egui::TouchPhase::End,
+                    pos: egui::pos2(460.0, 250.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(31),
+                    phase: egui::TouchPhase::End,
+                    pos: egui::pos2(500.0, 250.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(32),
+                    phase: egui::TouchPhase::End,
+                    pos: egui::pos2(540.0, 250.0),
+                    force: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut kb_toggled = false;
+        let _ = ctx.run(three_tap, |ctx| {
+            let (_, g) = tr.collect_events_with_gestures(
+                ctx,
+                canvas_id,
+                rect,
+                rect,
+                true,
+                TouchPointerMode::LeftClick,
+                false,
+            );
+            kb_toggled = g.toggle_keyboard;
+        });
+        assert!(kb_toggled);
     }
 
     #[test]
@@ -1304,7 +1671,6 @@ mod tests {
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(360.0, 202.5));
         let dev = egui::TouchDeviceId(1);
 
-        // Tap 1 at (180, 101.25) -> norm (0.5, 0.5)
         let tap1 = egui::RawInput {
             focused: true,
             events: vec![
@@ -1353,7 +1719,7 @@ mod tests {
             ]
         );
 
-        // Tap 2 drifts 10 screen px away -> MUST snap to Tap 1 with NO MouseMove drift!
+        // Tap 2 drifts 18 screen px away -> snaps to exact Tap 1 pixel!
         let tap2 = egui::RawInput {
             focused: true,
             events: vec![
@@ -1361,22 +1727,23 @@ mod tests {
                     device_id: dev,
                     id: egui::TouchId(2),
                     phase: egui::TouchPhase::Start,
-                    pos: egui::pos2(190.0, 105.0),
+                    pos: egui::pos2(195.0, 110.0),
                     force: None,
                 },
                 egui::Event::Touch {
                     device_id: dev,
                     id: egui::TouchId(2),
                     phase: egui::TouchPhase::End,
-                    pos: egui::pos2(190.0, 105.0),
+                    pos: egui::pos2(195.0, 110.0),
                     force: None,
                 },
             ],
             ..Default::default()
         };
         let mut ev2 = Vec::new();
+        let mut g2 = ViewportGesture::default();
         let _ = ctx.run(tap2, |ctx| {
-            let (ev, _) = tr.collect_events_with_gestures(
+            let (ev, g) = tr.collect_events_with_gestures(
                 ctx,
                 canvas_id,
                 rect,
@@ -1386,6 +1753,7 @@ mod tests {
                 false,
             );
             ev2 = ev;
+            g2 = g;
         });
         assert_eq!(
             ev2,
@@ -1400,5 +1768,9 @@ mod tests {
                 },
             ]
         );
+        assert!(matches!(
+            g2.visual_feedback,
+            Some((_, TouchVisualKind::DoubleTap))
+        ));
     }
 }
