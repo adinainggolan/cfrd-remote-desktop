@@ -1,0 +1,26 @@
+[package]
+name = "cfrd-android-server"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+description = "Android JNI native library for CFRD Remote Desktop Server over Cloudflare Tunnel"
+
+[lib]
+name = "cfrd_android_server"
+crate-type = ["cdylib"]
+
+[dependencies]
+android_logger = "0.14"
+anyhow = "1.0"
+cfrd-protocol = { path = "../cfrd-protocol" }
+cfrd-server = { path = "../cfrd-server" }
+jni = "0.21"
+log = "0.4"
+tokio = { version = "1.40", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
+tracing = { version = "0.1", features = ["log"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

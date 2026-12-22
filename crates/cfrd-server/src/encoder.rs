@@ -163,6 +163,66 @@ impl RawI420Frame {
             v: v_plane,
         }
     }
+
+    /// Fast BT.601 integer RGBA/RGBX -> planar I420 conversion with arbitrary row stride
+    /// (used by Android MediaProjection `ImageReader` RGBA_8888 frames).
+    #[allow(dead_code)]
+    pub fn from_rgba_strided(
+        frame_id: u64,
+        width: u32,
+        height: u32,
+        stride: usize,
+        rgba: &[u8],
+    ) -> Self {
+        let w = (width & !1).max(2) as usize;
+        let h = (height & !1).max(2) as usize;
+        let mut y_plane = vec![0u8; w * h];
+        let mut u_plane = vec![128u8; (w / 2) * (h / 2)];
+        let mut v_plane = vec![128u8; (w / 2) * (h / 2)];
+
+        for row in (0..h).step_by(2) {
+            let r0 = row * stride;
+            let r1 = (row + 1) * stride;
+            if r1 + w * 4 > rgba.len() {
+                break;
+            }
+            let y0_off = row * w;
+            let y1_off = (row + 1) * w;
+            let uv_off = (row / 2) * (w / 2);
+
+            for col in (0..w).step_by(2) {
+                let c0 = r0 + col * 4;
+                let c1 = c0 + 4;
+                let c2 = r1 + col * 4;
+                let c3 = c2 + 4;
+
+                let (r00, g00, b00) = (rgba[c0] as i32, rgba[c0 + 1] as i32, rgba[c0 + 2] as i32);
+                let (r01, g01, b01) = (rgba[c1] as i32, rgba[c1 + 1] as i32, rgba[c1 + 2] as i32);
+                let (r10, g10, b10) = (rgba[c2] as i32, rgba[c2 + 1] as i32, rgba[c2 + 2] as i32);
+                let (r11, g11, b11) = (rgba[c3] as i32, rgba[c3 + 1] as i32, rgba[c3 + 2] as i32);
+
+                y_plane[y0_off + col] = rgb_to_y(r00, g00, b00);
+                y_plane[y0_off + col + 1] = rgb_to_y(r01, g01, b01);
+                y_plane[y1_off + col] = rgb_to_y(r10, g10, b10);
+                y_plane[y1_off + col + 1] = rgb_to_y(r11, g11, b11);
+
+                let ra = (r00 + r01 + r10 + r11) >> 2;
+                let ga = (g00 + g01 + g10 + g11) >> 2;
+                let ba = (b00 + b01 + b10 + b11) >> 2;
+                u_plane[uv_off + col / 2] = rgb_to_u(ra, ga, ba);
+                v_plane[uv_off + col / 2] = rgb_to_v(ra, ga, ba);
+            }
+        }
+
+        Self {
+            frame_id,
+            width: w as u32,
+            height: h as u32,
+            y: y_plane,
+            u: u_plane,
+            v: v_plane,
+        }
+    }
 }
 
 #[inline]

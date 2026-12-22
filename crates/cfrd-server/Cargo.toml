@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "cfrd_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "cfrd-server"
 path = "src/main.rs"

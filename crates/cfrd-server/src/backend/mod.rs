@@ -14,7 +14,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use cfrd_protocol::InputEvent;
 use tokio::sync::{mpsc, watch};
-use tracing::{info, warn};
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+use tracing::info;
+use tracing::warn;
 
 use crate::config::BackendChoice;
 use crate::encoder::RawI420Frame;

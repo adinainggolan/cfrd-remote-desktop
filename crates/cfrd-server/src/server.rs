@@ -39,10 +39,26 @@ pub async fn run_ws_server(
     default_settings: StreamSettings,
     locked_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let host = hostname::get()
+    let host = std::env::var("CFRD_HOSTNAME")
         .ok()
-        .and_then(|s| s.into_string().ok())
-        .unwrap_or_else(|| "ubuntu-host".to_string());
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            hostname::get()
+                .ok()
+                .and_then(|s| s.into_string().ok())
+                .filter(|s| !s.trim().is_empty() && s != "localhost")
+        })
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "android") {
+                "android-device".to_string()
+            } else if cfg!(target_os = "windows") {
+                "windows-host".to_string()
+            } else if cfg!(target_os = "macos") {
+                "macos-host".to_string()
+            } else {
+                "linux-host".to_string()
+            }
+        });
 
     let state = Arc::new(SharedServerState {
         password,

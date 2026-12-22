@@ -42,20 +42,30 @@ impl TunnelGuard {
     }
 
     async fn start_quick_tunnel(cfg: &ServerConfig) -> Result<Self> {
-        let local_url = format!("http://{}:{}", cfg.bind, cfg.port);
+        let target_host = if cfg.bind == "0.0.0.0" || cfg.bind == "::" {
+            "127.0.0.1"
+        } else {
+            cfg.bind.as_str()
+        };
+        let local_url = format!("http://{}:{}", target_host, cfg.port);
         info!("Starting Cloudflare Quick Tunnel -> {local_url}");
 
         let mut cmd = Command::new(&cfg.cloudflared_bin);
-        cmd.args([
-            "tunnel",
-            "--no-autoupdate",
-            "--url",
-            &local_url,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        let mut args: Vec<&str> = vec!["tunnel", "--no-autoupdate"];
+        #[cfg(target_os = "android")]
+        {
+            // Android cellular/VPN networks frequently drop UDP QUIC; HTTP/2 over TCP is much more reliable.
+            args.push("--protocol");
+            args.push("http2");
+        }
+        args.push("--url");
+        args.push(&local_url);
+
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         let mut child = cmd.spawn().with_context(|| {
             format!(
@@ -69,24 +79,40 @@ impl TunnelGuard {
             .take()
             .context("Failed to capture cloudflared stderr")?;
 
-        let (url_tx, url_rx) = oneshot::channel::<String>();
+        let (url_tx, url_rx) = oneshot::channel::<Result<String, String>>();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             let mut url_tx = Some(url_tx);
+            let mut last_err = String::new();
             while let Ok(Some(line)) = reader.next_line().await {
-                debug!(target: "cloudflared", "{line}");
+                if line.contains("ERR") || line.contains("error") || line.contains("failed") {
+                    warn!(target: "cloudflared", "{line}");
+                    last_err = line.clone();
+                } else {
+                    debug!(target: "cloudflared", "{line}");
+                }
                 if let Some(found) = extract_trycloudflare_url(&line) {
                     if let Some(tx) = url_tx.take() {
-                        let _ = tx.send(found);
+                        let _ = tx.send(Ok(found));
                     }
                 }
             }
+            if let Some(tx) = url_tx.take() {
+                let msg = if last_err.is_empty() {
+                    "cloudflared exited before providing a tunnel URL".to_string()
+                } else {
+                    format!("cloudflared exited early: {last_err}")
+                };
+                let _ = tx.send(Err(msg));
+            }
         });
 
-        let public_http_url = tokio::time::timeout(Duration::from_secs(30), url_rx)
-            .await
-            .context("Timed out waiting for Cloudflare Quick Tunnel URL (30s)")?
-            .context("cloudflared exited before providing a tunnel URL")?;
+        let public_http_url = match tokio::time::timeout(Duration::from_secs(30), url_rx).await {
+            Ok(Ok(Ok(url))) => url,
+            Ok(Ok(Err(err_msg))) => bail!("{err_msg}"),
+            Ok(Err(_)) => bail!("cloudflared exited before providing a tunnel URL"),
+            Err(_) => bail!("Timed out waiting for Cloudflare Quick Tunnel URL (30s)"),
+        };
 
         let public_ws_url = http_to_ws_url(&public_http_url);
         info!("Cloudflare Quick Tunnel active: {public_http_url}");
@@ -109,7 +135,14 @@ impl TunnelGuard {
         info!("Starting Cloudflare Named Tunnel (token configured)");
 
         let mut cmd = Command::new(&cfg.cloudflared_bin);
-        cmd.args(["tunnel", "--no-autoupdate", "run", "--token", token])
+        let mut args: Vec<&str> = vec!["tunnel", "--no-autoupdate"];
+        #[cfg(target_os = "android")]
+        {
+            args.push("--protocol");
+            args.push("http2");
+        }
+        args.extend(["run", "--token", token]);
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

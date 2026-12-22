@@ -13,6 +13,49 @@ use tokio::process::Command;
 
 pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024; // 1 MiB text cap
 
+#[cfg(target_os = "android")]
+mod android_hook {
+    use std::sync::{Mutex, OnceLock};
+
+    pub type ReadFn = Box<dyn Fn() -> Option<String> + Send + Sync>;
+    pub type WriteFn = Box<dyn Fn(&str) -> anyhow::Result<()> + Send + Sync>;
+
+    static HOOKS: OnceLock<Mutex<(Option<ReadFn>, Option<WriteFn>)>> = OnceLock::new();
+
+    fn hooks() -> &'static Mutex<(Option<ReadFn>, Option<WriteFn>)> {
+        HOOKS.get_or_init(|| Mutex::new((None, None)))
+    }
+
+    pub fn set(read_fn: ReadFn, write_fn: WriteFn) {
+        if let Ok(mut guard) = hooks().lock() {
+            *guard = (Some(read_fn), Some(write_fn));
+        }
+    }
+
+    pub fn read() -> Option<String> {
+        hooks().lock().ok()?.0.as_ref().and_then(|f| f())
+    }
+
+    pub fn write(text: &str) -> anyhow::Result<()> {
+        let guard = hooks()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Clipboard hook lock poisoned"))?;
+        if let Some(f) = guard.1.as_ref() {
+            f(text)
+        } else {
+            anyhow::bail!("Clipboard Android belum terhubung")
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn set_android_clipboard_hooks(
+    read_fn: impl Fn() -> Option<String> + Send + Sync + 'static,
+    write_fn: impl Fn(&str) -> Result<()> + Send + Sync + 'static,
+) {
+    android_hook::set(Box::new(read_fn), Box::new(write_fn));
+}
+
 #[cfg(target_os = "linux")]
 fn is_wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
@@ -98,7 +141,20 @@ pub async fn read_clipboard_text() -> Option<String> {
             .flatten()
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        tokio::task::spawn_blocking(android_hook::read)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    )))]
     {
         None
     }
@@ -150,7 +206,20 @@ pub async fn write_clipboard_text(text: &str) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("{e}"))?
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        let owned = text.to_string();
+        tokio::task::spawn_blocking(move || android_hook::write(&owned))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    )))]
     {
         bail!("Clipboard tidak didukung di OS ini")
     }

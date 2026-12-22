@@ -63,7 +63,7 @@ jobs:
             dist/CFRD-macOS-universal.zip
             dist/cfrd-server-macos-universal
 
-  build-android-client:
+  build-android:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -77,9 +77,13 @@ jobs:
           yes | sdkmanager --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
           sdkmanager --sdk_root="$SDK_ROOT" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-      - name: Build signed Android APK (arm64-v8a)
+      - name: Build signed Android Client APK (arm64-v8a)
         run: ./scripts/build-android.sh
+      - name: Build signed Android Server APK (arm64-v8a)
+        run: ./scripts/build-android-server.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: cfrd-client-android-arm64
-          path: dist/cfrd-client-android-arm64.apk
+          name: cfrd-android-arm64
+          path: |
+            dist/cfrd-client-android-arm64.apk
+            dist/cfrd-server-android-arm64.apk

@@ -11,31 +11,45 @@ pub const FILE_CHUNK_SIZE: usize = 256 * 1024; // 256 KiB per WebSocket chunk
 pub const MAX_TRANSFER_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB safety cap
 const MAX_DIR_ENTRIES: usize = 2000;
 
+fn default_home_dir() -> PathBuf {
+    if let Some(custom) = std::env::var_os("CFRD_HOME_DIR") {
+        let p = PathBuf::from(custom);
+        if p.exists() {
+            return p;
+        }
+    }
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+}
+
 pub fn resolve_directory(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "~" {
-        return dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        return default_home_dir();
     }
     if trimmed == "~/Downloads" {
         if let Some(d) = dirs::download_dir() {
             return d;
         }
-        if let Some(h) = dirs::home_dir() {
-            return h.join("Downloads");
+        let h = default_home_dir();
+        let candidate = h.join("Downloads");
+        if candidate.exists() {
+            return candidate;
         }
+        return h;
     }
     if trimmed == "~/Desktop" {
         if let Some(d) = dirs::desktop_dir() {
             return d;
         }
-        if let Some(h) = dirs::home_dir() {
-            return h.join("Desktop");
+        let h = default_home_dir();
+        let candidate = h.join("Desktop");
+        if candidate.exists() {
+            return candidate;
         }
+        return h;
     }
     if let Some(rest) = trimmed.strip_prefix("~/") {
-        if let Some(h) = dirs::home_dir() {
-            return h.join(rest);
-        }
+        return default_home_dir().join(rest);
     }
     PathBuf::from(trimmed)
 }

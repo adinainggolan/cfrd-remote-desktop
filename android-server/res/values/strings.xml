@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_description">Izinkan CFRD Server menerjemahkan klik, geser, scroll, tombol navigasi, dan ketikan dari klien remote desktop ke layar Android ini.</string>
+</resources>

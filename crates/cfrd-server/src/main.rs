@@ -1,21 +1,12 @@
-mod backend;
-mod clipboard;
-mod config;
-mod encoder;
-mod files;
-mod server;
-mod session;
-mod tunnel;
-
 use anyhow::{Context, Result};
 use cfrd_protocol::{generate_password, StreamSettings};
+use cfrd_server::config::{ServerConfig, TunnelMode};
+use cfrd_server::tunnel::TunnelGuard;
+use cfrd_server::{backend, server, session};
 use clap::Parser;
 use tokio::net::TcpListener;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
-
-use crate::config::{ServerConfig, TunnelMode};
-use crate::tunnel::TunnelGuard;
 
 #[tokio::main]
 async fn main() -> Result<()> {
