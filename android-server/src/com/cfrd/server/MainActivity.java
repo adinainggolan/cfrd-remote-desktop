@@ -358,7 +358,7 @@ public class MainActivity extends Activity implements ScreenCaptureService.Statu
                 "状态与连接地址"));
 
         statusBadge = new TextView(this);
-        statusBadge.setText("●  OFFLINE");
+        statusBadge.setText(tr("●  OFFLINE", "●  OFFLINE", "●  离线"));
         statusBadge.setTextColor(TEXT_MUTED);
         statusBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         statusBadge.setTypeface(Typeface.DEFAULT_BOLD);
@@ -843,7 +843,10 @@ public class MainActivity extends Activity implements ScreenCaptureService.Statu
     private void requestMediaProjectionConsent() {
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         if (mpm == null) {
-            Toast.makeText(this, "MediaProjection unavailable", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, tr(
+                    "MediaProjection tidak tersedia",
+                    "MediaProjection unavailable",
+                    "MediaProjection 不可用"), Toast.LENGTH_LONG).show();
             return;
         }
         startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION);
@@ -905,18 +908,23 @@ public class MainActivity extends Activity implements ScreenCaptureService.Statu
                 : ("ws://" + ScreenCaptureService.getLocalIpv4Address() + ":" + parsePort() + "/ws");
 
         if (running) {
-            statusBadge.setText("●  ONLINE");
+            statusBadge.setText(tr("●  ONLINE", "●  ONLINE", "●  在线"));
             statusBadge.setTextColor(ACCENT_GREEN);
             startStopBtn.setText(tr("Hentikan Server", "Stop Server", "停止服务器"));
             startStopBtn.setBackground(roundedBox(ACCENT_RED, 0, 12));
         } else {
-            statusBadge.setText("●  OFFLINE");
+            statusBadge.setText(tr("●  OFFLINE", "●  OFFLINE", "●  离线"));
             statusBadge.setTextColor(TEXT_MUTED);
             startStopBtn.setText(tr("Mulai Server", "Start Server", "启动服务器"));
             startStopBtn.setBackground(roundedBox(ACCENT_GREEN, 0, 12));
         }
 
-        statusDetail.setText(lastStatusText);
+        statusDetail.setText(lastStatusText.isEmpty()
+                ? tr(
+                        "Tekan \"Mulai Server\" untuk membagikan layar Android ini.",
+                        "Tap \"Start Server\" to share this Android screen.",
+                        "点击“启动服务器”以共享此 Android 屏幕。")
+                : lastStatusText);
         if (!currentWsUrl.isEmpty()) {
             cfUrlText.setText("Cloudflare: " + currentWsUrl);
             cfUrlText.setTextColor(ACCENT_GREEN);

@@ -25,6 +25,8 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
+use crate::i18n::Language;
+
 #[derive(Debug, Clone)]
 pub struct ConnectParams {
     pub server_url: String,
@@ -32,6 +34,7 @@ pub struct ConnectParams {
     pub cf_access_client_id: String,
     pub cf_access_client_secret: String,
     pub initial_settings: StreamSettings,
+    pub language: Language,
 }
 
 #[derive(Debug)]
@@ -164,9 +167,20 @@ enum DecodeJob {
 /// Supports Cloudflare Tunnel domains (`https://`, `wss://`, bare domain), Tailscale CGNAT IPs
 /// (`100.64.0.0/10`, defaulting to `:8443`), Tailscale MagicDNS (`*.ts.net`), and local LAN IPs.
 pub fn normalize_ws_url(raw: &str) -> Result<String> {
+    normalize_ws_url_with_lang(raw, Language::Id)
+}
+
+pub fn normalize_ws_url_with_lang(raw: &str, lang: Language) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        bail!("Server URL tidak boleh kosong.");
+        bail!(
+            "{}",
+            lang.tr(
+                "Server URL tidak boleh kosong.",
+                "Server URL cannot be empty.",
+                "服务器地址不能为空。",
+            )
+        );
     }
 
     let with_scheme = if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
@@ -176,7 +190,14 @@ pub fn normalize_ws_url(raw: &str) -> Result<String> {
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
         format!("ws://{rest}")
     } else if trimmed.contains("://") {
-        bail!("Skema URL tidak didukung (harus ws://, wss://, http://, atau https://)");
+        bail!(
+            "{}",
+            lang.tr(
+                "Skema URL tidak didukung (harus ws://, wss://, http://, atau https://)",
+                "Unsupported URL scheme (must be ws://, wss://, http://, or https://)",
+                "不支持的 URL 协议（必须为 ws://、wss://、http:// 或 https://）",
+            )
+        );
     } else {
         let host_port = trimmed.split('/').next().unwrap_or(trimmed);
         let (host_only, has_port) = match host_port.rsplit_once(':') {
@@ -213,11 +234,22 @@ pub fn normalize_ws_url(raw: &str) -> Result<String> {
         }
     };
 
-    let mut parsed = url::Url::parse(&with_scheme)
-        .with_context(|| format!("URL tidak valid: '{raw}'"))?;
+    let mut parsed = url::Url::parse(&with_scheme).with_context(|| {
+        format!(
+            "{}: '{raw}'",
+            lang.tr("URL tidak valid", "Invalid URL", "无效的 URL")
+        )
+    })?;
 
     if parsed.scheme() != "ws" && parsed.scheme() != "wss" {
-        bail!("Skema URL tidak didukung (harus ws:// atau wss://)");
+        bail!(
+            "{}",
+            lang.tr(
+                "Skema URL tidak didukung (harus ws:// atau wss://)",
+                "Unsupported URL scheme (must be ws:// or wss://)",
+                "不支持的 URL 协议（必须为 ws:// 或 wss://）",
+            )
+        );
     }
 
     if parsed.path().is_empty() || parsed.path() == "/" {
@@ -248,7 +280,11 @@ pub fn spawn_network_session(
         {
             let reason = format!("{err:#}");
             let auth_rejected = reason.contains("Autentikasi ditolak")
-                || reason.contains("Versi protokol tidak cocok");
+                || reason.contains("Authentication rejected")
+                || reason.contains("身份验证被拒绝")
+                || reason.contains("Versi protokol tidak cocok")
+                || reason.contains("Protocol version mismatch")
+                || reason.contains("协议版本不匹配");
             let _ = event_tx.send(NetworkEvent::Disconnected {
                 reason,
                 auth_rejected,
@@ -269,7 +305,8 @@ async fn run_session(
     repaint_ctx: egui::Context,
 ) -> Result<()> {
     crate::init_tls_provider();
-    let ws_url = normalize_ws_url(&params.server_url)?;
+    let lang = params.language;
+    let ws_url = normalize_ws_url_with_lang(&params.server_url, lang)?;
     let _ = event_tx.send(NetworkEvent::Connecting(ws_url.clone()));
     repaint_ctx.request_repaint();
 
@@ -301,26 +338,52 @@ async fn run_session(
         tokio_tungstenite::connect_async_with_config(request, Some(ws_cfg), true),
     )
     .await
-    .context("Koneksi timeout (15 detik). Pastikan Cloudflare Tunnel aktif.")?
-    .context("Gagal terhubung ke server WebSocket")?;
+    .context(lang.tr(
+        "Koneksi timeout (15 detik). Pastikan tunnel / server aktif.",
+        "Connection timed out (15s). Make sure the server / tunnel is active.",
+        "连接超时（15秒）。请确保服务器或隧道已启动。",
+    ))?
+    .context(lang.tr(
+        "Gagal terhubung ke server WebSocket",
+        "Failed to connect to WebSocket server",
+        "无法连接到 WebSocket 服务器",
+    ))?;
 
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
     // Step 1: Receive AuthChallenge
-    let challenge = tokio::time::timeout(Duration::from_secs(10), read_server_msg(&mut ws_rx))
+    let challenge = tokio::time::timeout(Duration::from_secs(10), read_server_msg(&mut ws_rx, lang))
         .await
-        .context("Timeout menunggu challenge autentikasi dari server")??;
+        .context(lang.tr(
+            "Timeout menunggu challenge autentikasi dari server",
+            "Timed out waiting for authentication challenge from server",
+            "等待服务器身份验证质询超时",
+        ))??;
 
     let (server_proto, nonce) = match challenge {
         ServerMessage::AuthChallenge {
             protocol_version,
             nonce,
         } => (protocol_version, nonce),
-        other => bail!("Pesan awal tak terduga dari server: {other:?}"),
+        other => bail!(
+            "{}: {other:?}",
+            lang.tr(
+                "Pesan awal tak terduga dari server",
+                "Unexpected initial message from server",
+                "收到来自服务器的意外初始消息",
+            )
+        ),
     };
 
     if server_proto != PROTOCOL_VERSION {
-        bail!("Versi protokol tidak cocok (server={server_proto}, client={PROTOCOL_VERSION})");
+        bail!(
+            "{} (server={server_proto}, client={PROTOCOL_VERSION})",
+            lang.tr(
+                "Versi protokol tidak cocok",
+                "Protocol version mismatch",
+                "协议版本不匹配",
+            )
+        );
     }
 
     // Step 2: Send HMAC-SHA256 AuthResponse
@@ -349,9 +412,13 @@ async fn run_session(
     ws_tx.send(Message::Binary(auth_resp.to_bytes()?)).await?;
 
     // Step 3: Receive AuthResult
-    let auth_result = tokio::time::timeout(Duration::from_secs(10), read_server_msg(&mut ws_rx))
+    let auth_result = tokio::time::timeout(Duration::from_secs(10), read_server_msg(&mut ws_rx, lang))
         .await
-        .context("Timeout menunggu hasil autentikasi")??;
+        .context(lang.tr(
+            "Timeout menunggu hasil autentikasi",
+            "Timed out waiting for authentication result",
+            "等待身份验证结果超时",
+        ))??;
 
     let (width, height, hostname, display_backend) = match auth_result {
         ServerMessage::AuthResult {
@@ -370,9 +437,23 @@ async fn run_session(
             message,
             ..
         } => {
-            bail!("Autentikasi ditolak: {message}");
+            bail!(
+                "{}: {message}",
+                lang.tr(
+                    "Autentikasi ditolak",
+                    "Authentication rejected",
+                    "身份验证被拒绝",
+                )
+            );
         }
-        other => bail!("Respon autentikasi tak terduga: {other:?}"),
+        other => bail!(
+            "{}: {other:?}",
+            lang.tr(
+                "Respon autentikasi tak terduga",
+                "Unexpected authentication response",
+                "收到意外的身份验证响应",
+            )
+        ),
     };
 
     // Send initial preferred stream settings (codec, quality, fps, scale)
@@ -660,6 +741,7 @@ async fn run_session(
                                 wire_tx,
                                 ev_tx,
                                 rp,
+                                lang,
                             )
                             .await;
                         });
@@ -693,7 +775,13 @@ async fn run_session(
                         )).await;
                         let _ = ws_tx.close().await;
                         let _ = event_tx.send(NetworkEvent::Disconnected {
-                            reason: "Terputus oleh pengguna.".into(),
+                            reason: lang
+                                .tr(
+                                    "Terputus oleh pengguna.",
+                                    "Disconnected by user.",
+                                    "用户已断开连接。",
+                                )
+                                .into(),
                             auth_rejected: false,
                             user_requested: true,
                         });
@@ -840,6 +928,7 @@ async fn run_session(
                                     eof,
                                     error,
                                     &event_tx,
+                                    lang,
                                 );
                                 repaint_ctx.request_repaint();
                             }
@@ -858,7 +947,14 @@ async fn run_session(
                         let reason = frame
                             .map(|f| f.reason.to_string())
                             .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "Koneksi ditutup oleh server.".to_string());
+                            .unwrap_or_else(|| {
+                                lang.tr(
+                                    "Koneksi ditutup oleh server.",
+                                    "Connection closed by server.",
+                                    "服务器已关闭连接。",
+                                )
+                                .to_string()
+                            });
                         let _ = event_tx.send(NetworkEvent::Disconnected {
                             reason,
                             auth_rejected: false,
@@ -869,11 +965,21 @@ async fn run_session(
                     }
                     Some(Ok(_)) => {}
                     Some(Err(err)) => {
-                        break Err(err).context("Koneksi WebSocket terputus");
+                        break Err(err).context(lang.tr(
+                            "Koneksi WebSocket terputus",
+                            "WebSocket connection lost",
+                            "WebSocket 连接已断开",
+                        ));
                     }
                     None => {
                         let _ = event_tx.send(NetworkEvent::Disconnected {
-                            reason: "Koneksi ke server terputus.".into(),
+                            reason: lang
+                                .tr(
+                                    "Koneksi ke server terputus.",
+                                    "Connection to server lost.",
+                                    "与服务器的连接已断开。",
+                                )
+                                .into(),
                             auth_rejected: false,
                             user_requested: false,
                         });
@@ -896,7 +1002,7 @@ async fn run_session(
     loop_res
 }
 
-async fn read_server_msg<S>(ws_rx: &mut S) -> Result<ServerMessage>
+async fn read_server_msg<S>(ws_rx: &mut S, lang: Language) -> Result<ServerMessage>
 where
     S: StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
         + Unpin,
@@ -906,11 +1012,25 @@ where
             Message::Binary(bytes) => {
                 return Ok(ServerMessage::from_bytes(&bytes)?);
             }
-            Message::Close(_) => bail!("Server menutup koneksi sebelum handshake selesai"),
+            Message::Close(_) => bail!(
+                "{}",
+                lang.tr(
+                    "Server menutup koneksi sebelum handshake selesai",
+                    "Server closed connection before handshake completed",
+                    "握手完成前服务器关闭了连接",
+                )
+            ),
             _ => {}
         }
     }
-    bail!("Koneksi tertutup tak terduga")
+    bail!(
+        "{}",
+        lang.tr(
+            "Koneksi tertutup tak terduga",
+            "Connection closed unexpectedly",
+            "连接意外关闭",
+        )
+    )
 }
 
 fn decode_jpeg_rgba_raw(jpeg_bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
@@ -1027,6 +1147,7 @@ fn handle_download_chunk(
     eof: bool,
     error: Option<String>,
     event_tx: &mpsc::UnboundedSender<NetworkEvent>,
+    lang: Language,
 ) {
     if let Some(err) = error {
         if let Some(removed) = active.remove(&transfer_id) {
@@ -1063,7 +1184,14 @@ fn handle_download_chunk(
             total: total_size,
             done: true,
             saved_path: None,
-            error: Some("Ukuran file unduhan melebihi batas aman 512 MiB.".into()),
+            error: Some(
+                lang.tr(
+                    "Ukuran file unduhan melebihi batas aman 512 MiB.",
+                    "Download file exceeds the 512 MiB safety limit.",
+                    "下载文件超过 512 MiB 安全限制。",
+                )
+                .into(),
+            ),
         });
         return;
     }
@@ -1093,7 +1221,14 @@ fn handle_download_chunk(
             total: total_size,
             done: true,
             saved_path: None,
-            error: Some("Server mengirim data melebihi ukuran file yang dijanjikan.".into()),
+            error: Some(
+                lang.tr(
+                    "Server mengirim data melebihi ukuran file yang dijanjikan.",
+                    "Server sent more bytes than the declared file size.",
+                    "服务器发送的数据超过了声明的文件大小。",
+                )
+                .into(),
+            ),
         });
         return;
     }
@@ -1116,7 +1251,14 @@ fn handle_download_chunk(
                     total: total_size,
                     done: true,
                     saved_path: None,
-                    error: Some(format!("Gagal menyimpan file lokal: {err}")),
+                    error: Some(format!(
+                        "{}: {err}",
+                        lang.tr(
+                            "Gagal menyimpan file lokal",
+                            "Failed to save local file",
+                            "保存本地文件失败",
+                        )
+                    )),
                 });
                 return;
             }
@@ -1135,7 +1277,14 @@ fn handle_download_chunk(
                     total: total_size,
                     done: true,
                     saved_path: None,
-                    error: Some(format!("Gagal menulis file lokal: {err}")),
+                    error: Some(format!(
+                        "{}: {err}",
+                        lang.tr(
+                            "Gagal menulis file lokal",
+                            "Failed to write local file",
+                            "写入本地文件失败",
+                        )
+                    )),
                 });
                 return;
             }
@@ -1185,6 +1334,7 @@ async fn run_file_upload_task(
     wire_tx: mpsc::Sender<Vec<u8>>,
     event_tx: mpsc::UnboundedSender<NetworkEvent>,
     repaint_ctx: egui::Context,
+    lang: Language,
 ) {
     const CHUNK_SIZE: usize = 256 * 1024;
     let meta = match tokio::fs::metadata(&local_path).await {
@@ -1198,7 +1348,14 @@ async fn run_file_upload_task(
                 total: 0,
                 done: true,
                 saved_path: None,
-                error: Some("Path yang dipilih adalah folder, bukan file.".into()),
+                error: Some(
+                    lang.tr(
+                        "Path yang dipilih adalah folder, bukan file.",
+                        "Selected path is a folder, not a file.",
+                        "所选路径是文件夹，不是文件。",
+                    )
+                    .into(),
+                ),
             });
             repaint_ctx.request_repaint();
             return;
@@ -1212,7 +1369,14 @@ async fn run_file_upload_task(
                 total: 0,
                 done: true,
                 saved_path: None,
-                error: Some(format!("Gagal membaca file lokal: {err}")),
+                error: Some(format!(
+                    "{}: {err}",
+                    lang.tr(
+                        "Gagal membaca file lokal",
+                        "Failed to read local file",
+                        "读取本地文件失败",
+                    )
+                )),
             });
             repaint_ctx.request_repaint();
             return;
@@ -1231,7 +1395,14 @@ async fn run_file_upload_task(
                 total: total_size,
                 done: true,
                 saved_path: None,
-                error: Some(format!("Gagal membuka file lokal: {err}")),
+                error: Some(format!(
+                    "{}: {err}",
+                    lang.tr(
+                        "Gagal membuka file lokal",
+                        "Failed to open local file",
+                        "打开本地文件失败",
+                    )
+                )),
             });
             repaint_ctx.request_repaint();
             return;
@@ -1290,7 +1461,14 @@ async fn run_file_upload_task(
                     total: total_size,
                     done: true,
                     saved_path: None,
-                    error: Some(format!("Gagal membaca file saat upload: {err}")),
+                    error: Some(format!(
+                        "{}: {err}",
+                        lang.tr(
+                            "Gagal membaca file saat upload",
+                            "Failed to read file during upload",
+                            "上传时读取文件失败",
+                        )
+                    )),
                 });
                 repaint_ctx.request_repaint();
                 break;

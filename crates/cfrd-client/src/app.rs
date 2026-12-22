@@ -1216,20 +1216,36 @@ impl CfrdApp {
     }
 
     fn connect(&mut self, ctx: &egui::Context) {
+        let lang = self.profile.language;
         if self.profile.server_url.trim().is_empty() {
             self.status_message = Some(match self.profile.connection_mode {
-                ConnectionMode::Cloudflare => {
-                    "Masukkan URL Cloudflare Tunnel terlebih dahulu.".into()
-                }
-                ConnectionMode::Tailscale => {
-                    "Masukkan IP Tailscale (100.x.y.z) atau pilih peer terlebih dahulu.".into()
-                }
+                ConnectionMode::Cloudflare => lang
+                    .tr(
+                        "Masukkan URL Cloudflare Tunnel terlebih dahulu.",
+                        "Please enter the Cloudflare Tunnel URL first.",
+                        "请先输入 Cloudflare 隧道地址。",
+                    )
+                    .into(),
+                ConnectionMode::Tailscale => lang
+                    .tr(
+                        "Masukkan IP Tailscale (100.x.y.z) atau pilih peer terlebih dahulu.",
+                        "Please enter a Tailscale IP (100.x.y.z) or pick a peer first.",
+                        "请先输入 Tailscale IP（100.x.y.z）或选择一个设备。",
+                    )
+                    .into(),
             });
             self.is_error = true;
             return;
         }
         if self.password.is_empty() {
-            self.status_message = Some("Masukkan Password server terlebih dahulu.".into());
+            self.status_message = Some(
+                lang.tr(
+                    "Masukkan Password server terlebih dahulu.",
+                    "Please enter the server password first.",
+                    "请先输入服务器密码。",
+                )
+                .into(),
+            );
             self.is_error = true;
             return;
         }
@@ -1262,6 +1278,7 @@ impl CfrdApp {
             cf_access_client_id: self.profile.cf_access_client_id.clone(),
             cf_access_client_secret: self.cf_access_client_secret.clone(),
             initial_settings: self.profile.stream_settings(),
+            language: self.profile.language,
         };
 
         if let Ok(mut q) = self.frame_queue.lock() {
@@ -1341,7 +1358,14 @@ impl CfrdApp {
             }
             Err(err) => {
                 self.local_entries.clear();
-                self.local_list_error = Some(format!("Gagal membaca folder lokal: {err}"));
+                self.local_list_error = Some(format!(
+                    "{}: {err}",
+                    self.tr(
+                        "Gagal membaca folder lokal",
+                        "Failed to read local folder",
+                        "读取本地文件夹失败",
+                    )
+                ));
             }
         }
     }
@@ -1679,7 +1703,14 @@ impl CfrdApp {
                         let _ = clipboard::set_local_text(&text);
                         ctx.copy_text(text);
                     }
-                    self.clipboard_notice = Some("Clipboard diperbarui dari Ubuntu.".into());
+                    self.clipboard_notice = Some(
+                        self.tr(
+                            "Clipboard diperbarui dari server.",
+                            "Clipboard updated from remote host.",
+                            "剪贴板已从远程主机更新。",
+                        )
+                        .into(),
+                    );
                 }
                 NetworkEvent::FileList {
                     path,
@@ -1846,14 +1877,15 @@ impl CfrdApp {
     }
 
     fn render_login_screen(&mut self, ctx: &egui::Context) {
+        let lang = self.profile.language;
         let client_platform = if cfg!(target_os = "android") {
-            "Android Client"
+            lang.tr("Client Android", "Android Client", "Android 客户端")
         } else if cfg!(target_os = "linux") {
-            "Ubuntu / Linux Client"
+            lang.tr("Client Ubuntu / Linux", "Ubuntu / Linux Client", "Ubuntu / Linux 客户端")
         } else if cfg!(target_os = "macos") {
-            "macOS Client"
+            lang.tr("Client macOS", "macOS Client", "macOS 客户端")
         } else {
-            "Windows Client"
+            lang.tr("Client Windows", "Windows Client", "Windows 客户端")
         };
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -1862,9 +1894,13 @@ impl CfrdApp {
                 ui.vertical_centered(|ui| {
                     ui.add_space(top_pad);
                     ui.heading(
-                        egui::RichText::new("CFRD — Cloudflare & Tailscale Remote Desktop")
-                            .size(if cfg!(target_os = "android") { 19.0 } else { 25.0 })
-                            .strong(),
+                        egui::RichText::new(lang.tr(
+                            "CFRD — Remote Desktop Cloudflare & Tailscale",
+                            "CFRD — Cloudflare & Tailscale Remote Desktop",
+                            "CFRD — Cloudflare 与 Tailscale 远程桌面",
+                        ))
+                        .size(if cfg!(target_os = "android") { 19.0 } else { 25.0 })
+                        .strong(),
                     );
                     ui.label(
                         egui::RichText::new(format!(
@@ -1978,8 +2014,16 @@ impl CfrdApp {
                                 let is_connecting =
                                     matches!(self.state, ConnectionState::Connecting(_));
 
+                                let lang = self.profile.language;
                                 // Multi-profile selector (Feature #3)
-                                ui.label(egui::RichText::new("Profil Server Tersimpan").strong());
+                                ui.label(
+                                    egui::RichText::new(lang.tr(
+                                        "Profil Server Tersimpan",
+                                        "Saved Server Profiles",
+                                        "已保存的服务器配置",
+                                    ))
+                                    .strong(),
+                                );
                                 ui.horizontal_wrapped(|ui| {
                                     let selected_label = self.profile.active_profile_name();
                                     let mut pick_id: Option<String> = None;
@@ -2009,11 +2053,16 @@ impl CfrdApp {
                                     }
 
                                     if ui
-                                        .add_enabled(!is_connecting, egui::Button::new("+ Baru"))
+                                        .add_enabled(
+                                            !is_connecting,
+                                            egui::Button::new(lang.tr("+ Baru", "+ New", "+ 新建")),
+                                        )
                                         .clicked()
                                     {
                                         self.profile.create_blank_profile();
-                                        self.profile_name_draft = "Server Baru".to_string();
+                                        self.profile_name_draft = lang
+                                            .tr("Server Baru", "New Server", "新服务器")
+                                            .to_string();
                                         self.show_cf_access = false;
                                     }
 
@@ -2022,7 +2071,7 @@ impl CfrdApp {
                                             !is_connecting
                                                 && self.profile.saved_profiles.len() > 1
                                                 && self.profile.active_profile_id.is_some(),
-                                            egui::Button::new("Hapus"),
+                                            egui::Button::new(lang.tr("Hapus", "Delete", "删除")),
                                         )
                                         .clicked()
                                     {
@@ -2037,14 +2086,22 @@ impl CfrdApp {
                                         !is_connecting,
                                         egui::TextEdit::singleline(&mut self.profile_name_draft)
                                             .desired_width((card_width - 108.0).max(120.0))
-                                            .hint_text("Nama profil (misal: PC Kantor)"),
+                                            .hint_text(lang.tr(
+                                                "Nama profil (misal: PC Kantor)",
+                                                "Profile name (e.g. Office PC)",
+                                                "配置名称（例如：办公室电脑）",
+                                            )),
                                     );
                                     self.frame_text_edit_focused |= name_resp.has_focus();
                                     if ui
                                         .add_enabled(
                                             !is_connecting
                                                 && !self.profile.server_url.trim().is_empty(),
-                                            egui::Button::new("Simpan Profil"),
+                                            egui::Button::new(lang.tr(
+                                                "Simpan Profil",
+                                                "Save Profile",
+                                                "保存配置",
+                                            )),
                                         )
                                         .clicked()
                                     {
@@ -2052,7 +2109,12 @@ impl CfrdApp {
                                         self.profile.save_current_as_profile(&draft);
                                         self.profile_name_draft = self.profile.active_profile_name();
                                         self.status_message = Some(format!(
-                                            "Profil '{}' tersimpan.",
+                                            "{} '{}'",
+                                            lang.tr(
+                                                "Profil tersimpan:",
+                                                "Profile saved:",
+                                                "已保存配置:",
+                                            ),
                                             self.profile_name_draft
                                         ));
                                         self.is_error = false;
@@ -2060,14 +2122,25 @@ impl CfrdApp {
                                 });
 
                                 ui.add_space(10.0);
-                                ui.label(egui::RichText::new("Jalur Koneksi (Transport)").strong());
+                                ui.label(
+                                    egui::RichText::new(lang.tr(
+                                        "Jalur Koneksi (Transport)",
+                                        "Connection Transport",
+                                        "连接通道（传输方式）",
+                                    ))
+                                    .strong(),
+                                );
                                 ui.horizontal_wrapped(|ui| {
                                     ui.add_enabled_ui(!is_connecting, |ui| {
                                         if ui
                                             .selectable_value(
                                                 &mut self.profile.connection_mode,
                                                 ConnectionMode::Cloudflare,
-                                                "Cloudflare Tunnel (WSS)",
+                                                lang.tr(
+                                                    "Cloudflare Tunnel (WSS)",
+                                                    "Cloudflare Tunnel (WSS)",
+                                                    "Cloudflare 隧道 (WSS)",
+                                                ),
                                             )
                                             .changed()
                                         {
@@ -2077,7 +2150,11 @@ impl CfrdApp {
                                             .selectable_value(
                                                 &mut self.profile.connection_mode,
                                                 ConnectionMode::Tailscale,
-                                                "Tailscale (Direct P2P)",
+                                                lang.tr(
+                                                    "Tailscale (Direct P2P)",
+                                                    "Tailscale (Direct P2P)",
+                                                    "Tailscale (点对点直连)",
+                                                ),
                                             )
                                             .changed()
                                         {
@@ -2122,7 +2199,12 @@ impl CfrdApp {
                                                             .unwrap_or("100.x.x.x");
                                                         ui.label(
                                                             egui::RichText::new(format!(
-                                                                "● Tailscale Aktif ({ip})"
+                                                                "● {} ({ip})",
+                                                                lang.tr(
+                                                                    "Tailscale Aktif",
+                                                                    "Tailscale Active",
+                                                                    "Tailscale 已连接",
+                                                                )
                                                             ))
                                                             .color(egui::Color32::from_rgb(
                                                                 76, 217, 100,
@@ -2131,9 +2213,11 @@ impl CfrdApp {
                                                         );
                                                     } else {
                                                         ui.label(
-                                                            egui::RichText::new(
+                                                            egui::RichText::new(lang.tr(
                                                                 "○ Tailscale Lokal Tidak Aktif",
-                                                            )
+                                                                "○ Local Tailscale Inactive",
+                                                                "○ 本地 Tailscale 未连接",
+                                                            ))
                                                             .color(egui::Color32::from_rgb(
                                                                 240, 175, 70,
                                                             ))
@@ -2141,7 +2225,11 @@ impl CfrdApp {
                                                         );
                                                     }
                                                 } else {
-                                                    ui.label("Memeriksa status Tailscale...");
+                                                    ui.label(lang.tr(
+                                                        "Memeriksa status Tailscale...",
+                                                        "Checking Tailscale status...",
+                                                        "正在检查 Tailscale 状态...",
+                                                    ));
                                                 }
 
                                                 if is_loading {
@@ -2149,7 +2237,11 @@ impl CfrdApp {
                                                 } else if ui
                                                     .add_enabled(
                                                         !is_connecting,
-                                                        egui::Button::new("Refresh Peer"),
+                                                        egui::Button::new(lang.tr(
+                                                            "Refresh Peer",
+                                                            "Refresh Peers",
+                                                            "刷新设备列表",
+                                                        )),
                                                     )
                                                     .clicked()
                                                 {
@@ -2158,7 +2250,7 @@ impl CfrdApp {
                                             });
 
                                             ui.horizontal_wrapped(|ui| {
-                                                ui.label("Port:");
+                                                ui.label(lang.tr("Port:", "Port:", "端口:"));
                                                 ui.add_enabled(
                                                     !is_connecting && !self.tailscale_use_serve_https,
                                                     egui::DragValue::new(&mut self.tailscale_port)
@@ -2167,7 +2259,11 @@ impl CfrdApp {
                                                 );
                                                 ui.checkbox(
                                                     &mut self.tailscale_use_serve_https,
-                                                    "Tailscale Serve (HTTPS/WSS)",
+                                                    lang.tr(
+                                                        "Tailscale Serve (HTTPS/WSS)",
+                                                        "Tailscale Serve (HTTPS/WSS)",
+                                                        "Tailscale Serve (HTTPS/WSS 加密)",
+                                                    ),
                                                 );
                                             });
 
@@ -2182,9 +2278,11 @@ impl CfrdApp {
                                                 if !st.peers.is_empty() {
                                                     ui.add_space(4.0);
                                                     ui.label(
-                                                        egui::RichText::new(
+                                                        egui::RichText::new(lang.tr(
                                                             "Klik perangkat Tailscale untuk mengisi URL:",
-                                                        )
+                                                            "Click a Tailscale device to fill the URL:",
+                                                            "点击 Tailscale 设备自动填入地址:",
+                                                        ))
                                                         .small()
                                                         .color(egui::Color32::GRAY),
                                                     );
@@ -2249,12 +2347,24 @@ impl CfrdApp {
                                 ui.add_space(10.0);
                                 let (url_label, url_hint) = match self.profile.connection_mode {
                                     ConnectionMode::Cloudflare => (
-                                        "Server URL (Cloudflare Tunnel)",
+                                        lang.tr(
+                                            "Server URL (Cloudflare Tunnel)",
+                                            "Server URL (Cloudflare Tunnel)",
+                                            "服务器地址（Cloudflare 隧道）",
+                                        ),
                                         "https://remote.example.com",
                                     ),
                                     ConnectionMode::Tailscale => (
-                                        "Alamat Server Tailscale (IP 100.x.y.z / MagicDNS)",
-                                        "100.x.y.z atau nama-pc.tailxxxx.ts.net",
+                                        lang.tr(
+                                            "Alamat Server Tailscale (IP 100.x.y.z / MagicDNS)",
+                                            "Tailscale Server Address (100.x.y.z / MagicDNS)",
+                                            "Tailscale 服务器地址（IP 100.x.y.z / MagicDNS）",
+                                        ),
+                                        lang.tr(
+                                            "100.x.y.z atau nama-pc.tailxxxx.ts.net",
+                                            "100.x.y.z or my-pc.tailxxxx.ts.net",
+                                            "100.x.y.z 或 my-pc.tailxxxx.ts.net",
+                                        ),
                                     ),
                                 };
                                 ui.label(egui::RichText::new(url_label).strong());
@@ -2267,14 +2377,25 @@ impl CfrdApp {
                                 self.frame_text_edit_focused |= url_resp.has_focus();
 
                                 ui.add_space(12.0);
-                                ui.label(egui::RichText::new("Password Server").strong());
+                                ui.label(
+                                    egui::RichText::new(lang.tr(
+                                        "Password Server",
+                                        "Server Password",
+                                        "服务器密码",
+                                    ))
+                                    .strong(),
+                                );
                                 ui.horizontal(|ui| {
                                     let resp = ui.add_enabled(
                                         !is_connecting,
                                         egui::TextEdit::singleline(&mut self.password)
                                             .password(!self.show_password)
                                             .desired_width((card_width - 96.0).max(120.0))
-                                            .hint_text("Masukkan password dari terminal Ubuntu"),
+                                            .hint_text(lang.tr(
+                                                "Masukkan password dari server",
+                                                "Enter password shown on server",
+                                                "输入服务器显示的密码",
+                                            )),
                                     );
                                     self.frame_text_edit_focused |= resp.has_focus();
                                     if resp.lost_focus()
@@ -2284,7 +2405,11 @@ impl CfrdApp {
                                         self.connect(ctx);
                                     }
                                     if ui
-                                        .button(if self.show_password { "Sembunyi" } else { "Lihat" })
+                                        .button(if self.show_password {
+                                            lang.tr("Sembunyi", "Hide", "隐藏")
+                                        } else {
+                                            lang.tr("Lihat", "Show", "显示")
+                                        })
                                         .clicked()
                                     {
                                         self.show_password = !self.show_password;
@@ -2292,18 +2417,33 @@ impl CfrdApp {
                                 });
 
                                 ui.add_space(12.0);
-                                ui.label(egui::RichText::new("Codec Video").strong());
+                                ui.label(
+                                    egui::RichText::new(lang.tr(
+                                        "Codec Video",
+                                        "Video Codec",
+                                        "视频编码",
+                                    ))
+                                    .strong(),
+                                );
                                 ui.horizontal_wrapped(|ui| {
                                     ui.add_enabled_ui(!is_connecting, |ui| {
                                         ui.selectable_value(
                                             &mut self.profile.codec,
                                             VideoCodec::H264,
-                                            "H.264 Video (Paling Lancar)",
+                                            lang.tr(
+                                                "H.264 Video (Paling Lancar)",
+                                                "H.264 Video (Smoothest)",
+                                                "H.264 视频（最流畅）",
+                                            ),
                                         );
                                         ui.selectable_value(
                                             &mut self.profile.codec,
                                             VideoCodec::DeltaTiles,
-                                            "Delta Tiles (Teks Tajam)",
+                                            lang.tr(
+                                                "Delta Tiles (Teks Tajam)",
+                                                "Delta Tiles (Sharp Text)",
+                                                "Delta Tiles（文字清晰）",
+                                            ),
                                         );
                                         ui.selectable_value(
                                             &mut self.profile.codec,
@@ -2313,9 +2453,21 @@ impl CfrdApp {
                                     });
                                 });
                                 let codec_hint = match self.profile.codec {
-                                    VideoCodec::H264 => "Opsi 1: Streaming video H.264 hemat bandwidth (~1-4 Mbps), ideal lewat Cloudflare Tunnel.",
-                                    VideoCodec::DeltaTiles => "Opsi 2: Hanya mengirim kotak layar yang berubah (sangat tajam untuk teks/kantor).",
-                                    VideoCodec::Mjpeg => "Mode klasik full-frame JPEG.",
+                                    VideoCodec::H264 => lang.tr(
+                                        "Opsi 1: Streaming video H.264 hemat bandwidth (~1-4 Mbps), ideal lewat Cloudflare Tunnel.",
+                                        "Option 1: Low-bandwidth H.264 video stream (~1-4 Mbps), ideal over Cloudflare Tunnel.",
+                                        "选项 1：低带宽 H.264 视频流（约 1-4 Mbps），非常适合 Cloudflare 隧道。",
+                                    ),
+                                    VideoCodec::DeltaTiles => lang.tr(
+                                        "Opsi 2: Hanya mengirim kotak layar yang berubah (sangat tajam untuk teks/kantor).",
+                                        "Option 2: Sends only changed screen tiles (razor-sharp for coding & office text).",
+                                        "选项 2：仅发送变化的屏幕区域（代码与办公文字极其清晰）。",
+                                    ),
+                                    VideoCodec::Mjpeg => lang.tr(
+                                        "Mode klasik full-frame JPEG.",
+                                        "Classic full-frame JPEG fallback mode.",
+                                        "经典全帧 JPEG 兼容模式。",
+                                    ),
                                 };
                                 ui.label(
                                     egui::RichText::new(codec_hint)
@@ -2324,32 +2476,51 @@ impl CfrdApp {
                                 );
 
                                 ui.add_space(10.0);
-                                ui.collapsing("Pengaturan Streaming (Kualitas / FPS / Skala)", |ui| {
-                                    ui.add(
-                                        egui::Slider::new(&mut self.profile.quality, 25..=95)
-                                            .text("Kualitas / Bitrate"),
-                                    );
-                                    ui.add(
-                                        egui::Slider::new(&mut self.profile.max_fps, 5..=60)
-                                            .text("Target FPS"),
-                                    );
-                                    ui.horizontal(|ui| {
-                                        ui.label("Skala Resolusi:");
-                                        for pct in [50u8, 75, 100] {
-                                            ui.selectable_value(
-                                                &mut self.profile.scale_percent,
-                                                pct,
-                                                format!("{pct}%"),
-                                            );
-                                        }
-                                    });
-                                });
+                                ui.collapsing(
+                                    lang.tr(
+                                        "Pengaturan Streaming (Kualitas / FPS / Skala)",
+                                        "Stream Settings (Quality / FPS / Scale)",
+                                        "串流设置（画质 / 帧率 / 缩放）",
+                                    ),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Slider::new(&mut self.profile.quality, 25..=95)
+                                                .text(lang.tr(
+                                                    "Kualitas / Bitrate",
+                                                    "Quality / Bitrate",
+                                                    "画质 / 码率",
+                                                )),
+                                        );
+                                        ui.add(
+                                            egui::Slider::new(&mut self.profile.max_fps, 5..=60)
+                                                .text(lang.tr("Target FPS", "Target FPS", "目标帧率")),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.label(lang.tr(
+                                                "Skala Resolusi:",
+                                                "Resolution Scale:",
+                                                "分辨率缩放:",
+                                            ));
+                                            for pct in [50u8, 75, 100] {
+                                                ui.selectable_value(
+                                                    &mut self.profile.scale_percent,
+                                                    pct,
+                                                    format!("{pct}%"),
+                                                );
+                                            }
+                                        });
+                                    },
+                                );
 
                                 if self.profile.connection_mode == ConnectionMode::Cloudflare {
                                     ui.add_space(6.0);
                                     ui.checkbox(
                                         &mut self.show_cf_access,
-                                        "Gunakan Cloudflare Access Service Token (opsional)",
+                                        lang.tr(
+                                            "Gunakan Cloudflare Access Service Token (opsional)",
+                                            "Use Cloudflare Access Service Token (optional)",
+                                            "使用 Cloudflare Access 服务令牌（可选）",
+                                        ),
                                     );
                                     if self.show_cf_access {
                                         ui.add_space(4.0);
@@ -2434,15 +2605,35 @@ impl CfrdApp {
                                             .show(ui, |ui| {
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.spinner();
-                                                    ui.label(format!(
-                                                        "Menyambung ulang otomatis dalam {rem} dtk (percobaan #{})...",
-                                                        self.reconnect_attempt
-                                                    ));
-                                                    if ui.button("Sambung Sekarang").clicked() {
+                                                    ui.label(match lang {
+                                                        Language::Id => format!(
+                                                            "Menyambung ulang otomatis dalam {rem} dtk (percobaan #{})...",
+                                                            self.reconnect_attempt
+                                                        ),
+                                                        Language::En => format!(
+                                                            "Reconnecting automatically in {rem}s (attempt #{})...",
+                                                            self.reconnect_attempt
+                                                        ),
+                                                        Language::Zh => format!(
+                                                            "将在 {rem} 秒后自动重连（第 #{} 次尝试）...",
+                                                            self.reconnect_attempt
+                                                        ),
+                                                    });
+                                                    if ui
+                                                        .button(lang.tr(
+                                                            "Sambung Sekarang",
+                                                            "Reconnect Now",
+                                                            "立即重连",
+                                                        ))
+                                                        .clicked()
+                                                    {
                                                         self.next_reconnect_at = None;
                                                         self.connect(ctx);
                                                     }
-                                                    if ui.button("Batal").clicked() {
+                                                    if ui
+                                                        .button(lang.tr("Batal", "Cancel", "取消"))
+                                                        .clicked()
+                                                    {
                                                         self.next_reconnect_at = None;
                                                         self.was_authenticated_once = false;
                                                         self.reconnect_attempt = 0;
@@ -2457,14 +2648,21 @@ impl CfrdApp {
                                     if is_connecting {
                                         ui.spinner();
                                         ui.label(match self.profile.connection_mode {
-                                            ConnectionMode::Cloudflare => {
-                                                "Menghubungkan melalui Cloudflare Tunnel..."
-                                            }
-                                            ConnectionMode::Tailscale => {
-                                                "Menghubungkan melalui Tailscale WireGuard..."
-                                            }
+                                            ConnectionMode::Cloudflare => lang.tr(
+                                                "Menghubungkan melalui Cloudflare Tunnel...",
+                                                "Connecting via Cloudflare Tunnel...",
+                                                "正在通过 Cloudflare 隧道连接...",
+                                            ),
+                                            ConnectionMode::Tailscale => lang.tr(
+                                                "Menghubungkan melalui Tailscale WireGuard...",
+                                                "Connecting via Tailscale WireGuard...",
+                                                "正在通过 Tailscale WireGuard 连接...",
+                                            ),
                                         });
-                                        if ui.button("Batal").clicked() {
+                                        if ui
+                                            .button(lang.tr("Batal", "Cancel", "取消"))
+                                            .clicked()
+                                        {
                                             self.disconnect();
                                         }
                                     } else {
@@ -3191,14 +3389,23 @@ impl CfrdApp {
                                         430.0_f32.min((ui.available_width() - 24.0).max(240.0)),
                                     );
                                     ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                        let lang = self.profile.language;
                                         ui.heading(
-                                            egui::RichText::new("Layar Ubuntu Sedang Terkunci")
-                                                .size(20.0)
-                                                .strong(),
+                                            egui::RichText::new(lang.tr(
+                                                "Layar Ubuntu Sedang Terkunci",
+                                                "Remote Ubuntu Screen Is Locked",
+                                                "远程 Ubuntu 屏幕已锁定",
+                                            ))
+                                            .size(20.0)
+                                            .strong(),
                                         );
                                         ui.add_space(6.0);
                                         let desc = if self.lock_message.is_empty() {
-                                            "Ubuntu Wayland menghentikan streaming saat terkunci. Masukkan password login Ubuntu Anda untuk membuka kunci dan melanjutkan."
+                                            lang.tr(
+                                                "Ubuntu Wayland menghentikan streaming saat terkunci. Masukkan password login Ubuntu Anda untuk membuka kunci dan melanjutkan.",
+                                                "Ubuntu Wayland pauses screen streaming while locked. Enter your Ubuntu login password to unlock and resume.",
+                                                "Ubuntu Wayland 锁屏时会暂停画面串流。请输入您的 Ubuntu 登录密码以解锁并继续。",
+                                            )
                                         } else {
                                             &self.lock_message
                                         };
@@ -3209,14 +3416,23 @@ impl CfrdApp {
                                         ui.add_space(14.0);
 
                                         ui.label(
-                                            egui::RichText::new("Password Login Ubuntu").strong(),
+                                            egui::RichText::new(lang.tr(
+                                                "Password Login Ubuntu",
+                                                "Ubuntu Login Password",
+                                                "Ubuntu 登录密码",
+                                            ))
+                                            .strong(),
                                         );
                                         let resp = ui.add_enabled(
                                             !self.unlock_in_progress,
                                             egui::TextEdit::singleline(&mut self.ubuntu_password)
                                                 .password(true)
                                                 .desired_width(f32::INFINITY)
-                                                .hint_text("Masukkan password akun login Ubuntu"),
+                                                .hint_text(lang.tr(
+                                                    "Masukkan password akun login Ubuntu",
+                                                    "Enter your Ubuntu account password",
+                                                    "输入您的 Ubuntu 账户密码",
+                                                )),
                                         );
                                         self.frame_text_edit_focused |= resp.has_focus();
 
@@ -3230,16 +3446,20 @@ impl CfrdApp {
                                         ui.horizontal(|ui| {
                                             if self.unlock_in_progress {
                                                 ui.spinner();
-                                                ui.label(
+                                                ui.label(lang.tr(
                                                     "Memverifikasi password & membuka kunci...",
-                                                );
+                                                    "Verifying password & unlocking...",
+                                                    "正在验证密码并解锁...",
+                                                ));
                                             } else if ui
                                                 .add_enabled(
                                                     !self.ubuntu_password.is_empty(),
                                                     egui::Button::new(
-                                                        egui::RichText::new(
+                                                        egui::RichText::new(lang.tr(
                                                             "  Buka Kunci (Unlock)  ",
-                                                        )
+                                                            "  Unlock Session  ",
+                                                            "  解锁会话  ",
+                                                        ))
                                                         .strong(),
                                                     )
                                                     .min_size(egui::vec2(170.0, 32.0)),
@@ -3262,7 +3482,11 @@ impl CfrdApp {
                                         ui.add_space(6.0);
                                         if !self.unlock_in_progress
                                             && ui
-                                                .small_button("Kembali ke tampilan desktop")
+                                                .small_button(lang.tr(
+                                                    "Kembali ke tampilan desktop",
+                                                    "Return to desktop view",
+                                                    "返回桌面视图",
+                                                ))
                                                 .clicked()
                                         {
                                             self.remote_locked = false;
@@ -3410,7 +3634,11 @@ impl CfrdApp {
                     ui.centered_and_justified(|ui| {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Menunggu frame pertama dari Ubuntu server...");
+                            ui.label(self.tr(
+                                "Menunggu frame pertama dari server...",
+                                "Waiting for first frame from server...",
+                                "正在等待服务器的首帧画面...",
+                            ));
                         });
                     });
                 }
@@ -3545,86 +3773,143 @@ impl CfrdApp {
     }
 
     fn render_clipboard_panel(&mut self, ctx: &egui::Context, is_mobile_ui: bool) {
+        let lang = self.profile.language;
         let mut open = self.show_clipboard_panel;
         let max_w = if is_mobile_ui {
             (ctx.screen_rect().width() - 16.0).max(260.0)
         } else {
             460.0
         };
-        egui::Window::new("Clipboard 2-Arah (Client <-> Ubuntu)")
-            .open(&mut open)
-            .resizable(true)
-            .collapsible(false)
-            .default_width(max_w)
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 44.0))
-            .show(ctx, |ui| {
-                ui.set_max_width(max_w);
-                #[cfg(not(target_os = "android"))]
-                if ui
-                    .checkbox(
-                        &mut self.profile.auto_clipboard_sync,
+        egui::Window::new(lang.tr(
+            "Clipboard 2-Arah (Client <-> Server)",
+            "Two-Way Clipboard (Client <-> Server)",
+            "双向剪贴板（客户端 <-> 服务器）",
+        ))
+        .open(&mut open)
+        .resizable(true)
+        .collapsible(false)
+        .default_width(max_w)
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 44.0))
+        .show(ctx, |ui| {
+            ui.set_max_width(max_w);
+            #[cfg(not(target_os = "android"))]
+            if ui
+                .checkbox(
+                    &mut self.profile.auto_clipboard_sync,
+                    lang.tr(
                         "Auto-Sync otomatis dengan clipboard OS",
-                    )
-                    .changed()
+                        "Auto-sync with local OS clipboard",
+                        "自动与本机系统剪贴板同步",
+                    ),
+                )
+                .changed()
+            {
+                self.profile.save();
+            }
+
+            ui.label(
+                egui::RichText::new(lang.tr(
+                    "Tempel teks di kotak ini untuk dikirim ke server, atau salin teks yang datang dari server:",
+                    "Paste text here to send to the remote host, or copy text received from the remote host:",
+                    "在此粘贴文本以发送到远程主机，或复制来自远程主机的文本:",
+                ))
+                .small()
+                .color(egui::Color32::GRAY),
+            );
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut self.clipboard_editor_text)
+                    .desired_rows(5)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(lang.tr(
+                        "Teks clipboard...",
+                        "Clipboard text...",
+                        "剪贴板文本...",
+                    )),
+            );
+            self.frame_text_edit_focused |= resp.has_focus();
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(lang.tr("Kirim ke Server", "Send to Server", "发送到服务器"))
+                    .clicked()
                 {
-                    self.profile.save();
+                    let text = self.clipboard_editor_text.clone();
+                    self.last_synced_clipboard = text.clone();
+                    if let Some(tx) = &self.cmd_tx {
+                        let _ = tx.send(NetworkCommand::ClipboardSet(text));
+                        self.clipboard_notice = Some(
+                            lang.tr(
+                                "Teks dikirim ke clipboard server.",
+                                "Text sent to remote clipboard.",
+                                "文本已发送到远程剪贴板。",
+                            )
+                            .into(),
+                        );
+                    }
                 }
-
-                ui.label(
-                    egui::RichText::new(
-                        "Tempel teks di kotak ini untuk dikirim ke Ubuntu, atau salin teks yang datang dari Ubuntu:",
-                    )
-                    .small()
-                    .color(egui::Color32::GRAY),
-                );
-                let resp = ui.add(
-                    egui::TextEdit::multiline(&mut self.clipboard_editor_text)
-                        .desired_rows(5)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Teks clipboard..."),
-                );
-                self.frame_text_edit_focused |= resp.has_focus();
-
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Kirim ke Ubuntu").clicked() {
-                        let text = self.clipboard_editor_text.clone();
-                        self.last_synced_clipboard = text.clone();
-                        if let Some(tx) = &self.cmd_tx {
-                            let _ = tx.send(NetworkCommand::ClipboardSet(text));
-                            self.clipboard_notice = Some("Teks dikirim ke clipboard Ubuntu.".into());
-                        }
+                if ui
+                    .button(lang.tr(
+                        "Kirim & Paste (Ctrl+V)",
+                        "Send & Paste (Ctrl+V)",
+                        "发送并粘贴 (Ctrl+V)",
+                    ))
+                    .clicked()
+                {
+                    let text = self.clipboard_editor_text.clone();
+                    self.last_synced_clipboard = text.clone();
+                    if let Some(tx) = &self.cmd_tx {
+                        let _ = tx.send(NetworkCommand::ClipboardSet(text));
                     }
-                    if ui.button("Kirim & Paste (Ctrl+V)").clicked() {
-                        let text = self.clipboard_editor_text.clone();
-                        self.last_synced_clipboard = text.clone();
-                        if let Some(tx) = &self.cmd_tx {
-                            let _ = tx.send(NetworkCommand::ClipboardSet(text));
-                        }
-                        self.send_shortcut(&[KeyCode::ControlLeft, KeyCode::V]);
-                        self.clipboard_notice = Some("Teks dikirim & Ctrl+V dijalankan.".into());
+                    self.send_shortcut(&[KeyCode::ControlLeft, KeyCode::V]);
+                    self.clipboard_notice = Some(
+                        lang.tr(
+                            "Teks dikirim & Ctrl+V dijalankan.",
+                            "Text sent & Ctrl+V triggered.",
+                            "已发送文本并执行 Ctrl+V。",
+                        )
+                        .into(),
+                    );
+                }
+                if ui
+                    .button(lang.tr(
+                        "Ambil dari Server",
+                        "Fetch from Server",
+                        "从服务器获取",
+                    ))
+                    .clicked()
+                {
+                    if let Some(tx) = &self.cmd_tx {
+                        let _ = tx.send(NetworkCommand::ClipboardGet);
                     }
-                    if ui.button("Ambil dari Ubuntu").clicked() {
-                        if let Some(tx) = &self.cmd_tx {
-                            let _ = tx.send(NetworkCommand::ClipboardGet);
-                        }
-                    }
-                    if ui.button("Salin Lokal").clicked() {
-                        let _ = clipboard::set_local_text(&self.clipboard_editor_text);
-                        ctx.copy_text(self.clipboard_editor_text.clone());
-                        self.clipboard_notice = Some("Disalin ke clipboard lokal.".into());
-                    }
-                });
-
-                if let Some(notice) = &self.clipboard_notice {
-                    ui.add_space(4.0);
-                    ui.colored_label(egui::Color32::from_rgb(100, 215, 140), notice);
+                }
+                if ui
+                    .button(lang.tr("Salin Lokal", "Copy Local", "复制到本地"))
+                    .clicked()
+                {
+                    let _ = clipboard::set_local_text(&self.clipboard_editor_text);
+                    ctx.copy_text(self.clipboard_editor_text.clone());
+                    self.clipboard_notice = Some(
+                        lang.tr(
+                            "Disalin ke clipboard lokal.",
+                            "Copied to local clipboard.",
+                            "已复制到本地剪贴板。",
+                        )
+                        .into(),
+                    );
                 }
             });
+
+            if let Some(notice) = &self.clipboard_notice {
+                ui.add_space(4.0);
+                ui.colored_label(egui::Color32::from_rgb(100, 215, 140), notice);
+            }
+        });
         self.show_clipboard_panel = open;
     }
 
     fn render_file_panel(&mut self, ctx: &egui::Context, is_mobile_ui: bool) {
+        let lang = self.profile.language;
         let mut open = self.show_file_panel;
         let max_w = if is_mobile_ui {
             (ctx.screen_rect().width() - 16.0).max(280.0)
@@ -3633,308 +3918,385 @@ impl CfrdApp {
         };
         let list_h = if is_mobile_ui { 200.0 } else { 260.0 };
 
-        egui::Window::new("Transfer File 2-Arah (Upload / Download)")
-            .open(&mut open)
-            .resizable(true)
-            .collapsible(false)
-            .default_width(max_w)
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 44.0))
-            .show(ctx, |ui| {
-                ui.set_max_width(max_w);
+        egui::Window::new(lang.tr(
+            "Transfer File 2-Arah (Upload / Download)",
+            "Two-Way File Transfer (Upload / Download)",
+            "双向文件传输（上传 / 下载）",
+        ))
+        .open(&mut open)
+        .resizable(true)
+        .collapsible(false)
+        .default_width(max_w)
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 44.0))
+        .show(ctx, |ui| {
+            ui.set_max_width(max_w);
 
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(
-                            self.file_tab == FilePanelTab::RemoteUbuntu,
-                            "File Ubuntu (Unduh)",
-                        )
-                        .clicked()
-                    {
-                        self.file_tab = FilePanelTab::RemoteUbuntu;
-                        if self.remote_entries.is_empty() {
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(
+                        self.file_tab == FilePanelTab::RemoteUbuntu,
+                        lang.tr(
+                            "File Server (Unduh)",
+                            "Remote Files (Download)",
+                            "远程文件（下载）",
+                        ),
+                    )
+                    .clicked()
+                {
+                    self.file_tab = FilePanelTab::RemoteUbuntu;
+                    if self.remote_entries.is_empty() {
+                        let dir = self.remote_dir.clone();
+                        self.request_remote_dir(&dir);
+                    }
+                }
+                if ui
+                    .selectable_label(
+                        self.file_tab == FilePanelTab::LocalUpload,
+                        lang.tr(
+                            "Unggah dari Perangkat Ini",
+                            "Upload from This Device",
+                            "从本机上传",
+                        ),
+                    )
+                    .clicked()
+                {
+                    self.file_tab = FilePanelTab::LocalUpload;
+                    self.refresh_local_dir();
+                }
+            });
+            ui.separator();
+
+            match self.file_tab {
+                FilePanelTab::RemoteUbuntu => {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(lang.tr("Home", "Home", "主目录")).clicked() {
+                            self.request_remote_dir("~");
+                        }
+                        if ui
+                            .button(lang.tr("Unduhan", "Downloads", "下载"))
+                            .clicked()
+                        {
+                            self.request_remote_dir("~/Downloads");
+                        }
+                        if ui
+                            .button(lang.tr("Desktop", "Desktop", "桌面"))
+                            .clicked()
+                        {
+                            self.request_remote_dir("~/Desktop");
+                        }
+                        if let Some(parent) = self.remote_parent.clone() {
+                            if ui
+                                .button(lang.tr("↑ Naik", "↑ Up", "↑ 上一级"))
+                                .clicked()
+                            {
+                                self.request_remote_dir(&parent);
+                            }
+                        }
+                        if ui
+                            .button(lang.tr("Muat Ulang", "Refresh", "刷新"))
+                            .clicked()
+                        {
                             let dir = self.remote_dir.clone();
                             self.request_remote_dir(&dir);
                         }
-                    }
-                    if ui
-                        .selectable_label(
-                            self.file_tab == FilePanelTab::LocalUpload,
-                            "Unggah dari Perangkat Ini",
-                        )
-                        .clicked()
-                    {
-                        self.file_tab = FilePanelTab::LocalUpload;
-                        self.refresh_local_dir();
-                    }
-                });
-                ui.separator();
+                    });
 
-                match self.file_tab {
-                    FilePanelTab::RemoteUbuntu => {
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("Home").clicked() {
-                                self.request_remote_dir("~");
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {}",
+                            lang.tr("Folder Server:", "Remote Folder:", "远程目录:"),
+                            if self.remote_dir.is_empty() {
+                                "~"
+                            } else {
+                                &self.remote_dir
                             }
-                            if ui.button("Downloads").clicked() {
-                                self.request_remote_dir("~/Downloads");
-                            }
-                            if ui.button("Desktop").clicked() {
-                                self.request_remote_dir("~/Desktop");
-                            }
-                            if let Some(parent) = self.remote_parent.clone() {
-                                if ui.button("↑ Naik").clicked() {
-                                    self.request_remote_dir(&parent);
-                                }
-                            }
-                            if ui.button("Refresh").clicked() {
-                                let dir = self.remote_dir.clone();
-                                self.request_remote_dir(&dir);
-                            }
-                        });
+                        ))
+                        .small()
+                        .monospace(),
+                    );
 
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Folder Ubuntu: {}",
-                                if self.remote_dir.is_empty() {
-                                    "~"
-                                } else {
-                                    &self.remote_dir
-                                }
-                            ))
-                            .small()
-                            .monospace(),
-                        );
-
-                        if self.remote_list_loading {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Memuat isi folder Ubuntu...");
-                            });
-                        }
-                        if let Some(err) = &self.remote_list_error {
-                            ui.colored_label(egui::Color32::from_rgb(240, 95, 95), err);
-                        }
-
-                        let mut nav_target: Option<String> = None;
-                        let mut dl_target: Option<(String, String, u64)> = None;
-
-                        egui::ScrollArea::vertical()
-                            .id_salt("cfrd_remote_files_scroll")
-                            .max_height(list_h)
-                            .show(ui, |ui| {
-                                for entry in &self.remote_entries {
-                                    ui.horizontal(|ui| {
-                                        if entry.is_dir {
-                                            if ui.button(format!("[DIR] {}", entry.name)).clicked()
-                                            {
-                                                let next = if self.remote_dir.ends_with('/') {
-                                                    format!("{}{}", self.remote_dir, entry.name)
-                                                } else {
-                                                    format!("{}/{}", self.remote_dir, entry.name)
-                                                };
-                                                nav_target = Some(next);
-                                            }
-                                        } else {
-                                            ui.label(&entry.name);
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui.small_button("Unduh").clicked() {
-                                                        let full = if self.remote_dir.ends_with('/')
-                                                        {
-                                                            format!(
-                                                                "{}{}",
-                                                                self.remote_dir, entry.name
-                                                            )
-                                                        } else {
-                                                            format!(
-                                                                "{}/{}",
-                                                                self.remote_dir, entry.name
-                                                            )
-                                                        };
-                                                        dl_target = Some((
-                                                            full,
-                                                            entry.name.clone(),
-                                                            entry.size,
-                                                        ));
-                                                    }
-                                                    ui.label(
-                                                        egui::RichText::new(format_bytes(
-                                                            entry.size,
-                                                        ))
-                                                        .small()
-                                                        .color(egui::Color32::GRAY),
-                                                    );
-                                                },
-                                            );
-                                        }
-                                    });
-                                }
-                            });
-
-                        if let Some(next) = nav_target {
-                            self.request_remote_dir(&next);
-                        }
-                        if let Some((path, name, size)) = dl_target {
-                            self.start_download_file(path, name, size);
-                        }
-                    }
-
-                    FilePanelTab::LocalUpload => {
-                        let dest_label = if self.remote_dir.is_empty() {
-                            "~/Downloads".to_string()
-                        } else {
-                            self.remote_dir.clone()
-                        };
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Tujuan upload di Ubuntu: {dest_label} (atau drag-and-drop file ke jendela ini)"
-                            ))
-                            .small()
-                            .color(egui::Color32::GRAY),
-                        );
-
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("Home").clicked() {
-                                self.local_dir =
-                                    resolve_default_local_dir(self.hooks.config_dir.as_deref());
-                                self.refresh_local_dir();
-                            }
-                            if ui.button("Downloads").clicked() {
-                                self.local_dir =
-                                    resolve_default_download_dir(self.hooks.config_dir.as_deref());
-                                self.refresh_local_dir();
-                            }
-                            if let Some(parent) = self.local_dir.parent().map(|p| p.to_path_buf()) {
-                                if ui.button("↑ Naik").clicked() {
-                                    self.local_dir = parent;
-                                    self.refresh_local_dir();
-                                }
-                            }
-                            if ui.button("Refresh").clicked() {
-                                self.refresh_local_dir();
-                            }
-                        });
-
+                    if self.remote_list_loading {
                         ui.horizontal(|ui| {
-                            let path_resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.local_path_input)
-                                    .desired_width((max_w - 90.0).max(120.0))
-                                    .hint_text("Path folder/file lokal..."),
-                            );
-                            self.frame_text_edit_focused |= path_resp.has_focus();
-                            if ui.button("Buka").clicked()
-                                || (path_resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                            {
-                                let p = PathBuf::from(self.local_path_input.trim());
-                                if p.is_file() {
-                                    self.start_upload_file(p);
-                                } else {
-                                    self.local_dir = p;
-                                    self.refresh_local_dir();
-                                }
+                            ui.spinner();
+                            ui.label(lang.tr(
+                                "Memuat isi folder server...",
+                                "Loading remote folder...",
+                                "正在加载远程目录...",
+                            ));
+                        });
+                    }
+                    if let Some(err) = &self.remote_list_error {
+                        ui.colored_label(egui::Color32::from_rgb(240, 95, 95), err);
+                    }
+
+                    let mut nav_target: Option<String> = None;
+                    let mut dl_target: Option<(String, String, u64)> = None;
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("cfrd_remote_files_scroll")
+                        .max_height(list_h)
+                        .show(ui, |ui| {
+                            for entry in &self.remote_entries {
+                                ui.horizontal(|ui| {
+                                    if entry.is_dir {
+                                        if ui.button(format!("[DIR] {}", entry.name)).clicked() {
+                                            let next = if self.remote_dir.ends_with('/') {
+                                                format!("{}{}", self.remote_dir, entry.name)
+                                            } else {
+                                                format!("{}/{}", self.remote_dir, entry.name)
+                                            };
+                                            nav_target = Some(next);
+                                        }
+                                    } else {
+                                        ui.label(&entry.name);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button(lang.tr(
+                                                        "Unduh",
+                                                        "Download",
+                                                        "下载",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    let full = if self.remote_dir.ends_with('/') {
+                                                        format!(
+                                                            "{}{}",
+                                                            self.remote_dir, entry.name
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{}/{}",
+                                                            self.remote_dir, entry.name
+                                                        )
+                                                    };
+                                                    dl_target = Some((
+                                                        full,
+                                                        entry.name.clone(),
+                                                        entry.size,
+                                                    ));
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(format_bytes(entry.size))
+                                                        .small()
+                                                        .color(egui::Color32::GRAY),
+                                                );
+                                            },
+                                        );
+                                    }
+                                });
                             }
                         });
 
-                        if let Some(err) = &self.local_list_error {
-                            ui.colored_label(egui::Color32::from_rgb(240, 95, 95), err);
-                        }
+                    if let Some(next) = nav_target {
+                        self.request_remote_dir(&next);
+                    }
+                    if let Some((path, name, size)) = dl_target {
+                        self.start_download_file(path, name, size);
+                    }
+                }
 
-                        let mut nav_local: Option<PathBuf> = None;
-                        let mut upload_local: Option<PathBuf> = None;
+                FilePanelTab::LocalUpload => {
+                    let dest_label = if self.remote_dir.is_empty() {
+                        "~/Downloads".to_string()
+                    } else {
+                        self.remote_dir.clone()
+                    };
+                    ui.label(
+                        egui::RichText::new(match lang {
+                            Language::Id => format!(
+                                "Tujuan upload di server: {dest_label} (atau drag-and-drop file ke jendela ini)"
+                            ),
+                            Language::En => format!(
+                                "Upload destination on server: {dest_label} (or drag-and-drop files onto this window)"
+                            ),
+                            Language::Zh => format!(
+                                "服务器上传目标: {dest_label}（或直接拖拽文件到此窗口）"
+                            ),
+                        })
+                        .small()
+                        .color(egui::Color32::GRAY),
+                    );
 
-                        egui::ScrollArea::vertical()
-                            .id_salt("cfrd_local_files_scroll")
-                            .max_height(list_h)
-                            .show(ui, |ui| {
-                                for entry in &self.local_entries {
-                                    ui.horizontal(|ui| {
-                                        let full = self.local_dir.join(&entry.name);
-                                        if entry.is_dir {
-                                            if ui.button(format!("[DIR] {}", entry.name)).clicked()
-                                            {
-                                                nav_local = Some(full);
-                                            }
-                                        } else {
-                                            ui.label(&entry.name);
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui.small_button("Unggah").clicked() {
-                                                        upload_local = Some(full);
-                                                    }
-                                                    ui.label(
-                                                        egui::RichText::new(format_bytes(
-                                                            entry.size,
-                                                        ))
-                                                        .small()
-                                                        .color(egui::Color32::GRAY),
-                                                    );
-                                                },
-                                            );
-                                        }
-                                    });
-                                }
-                            });
-
-                        if let Some(dir) = nav_local {
-                            self.local_dir = dir;
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(lang.tr("Home", "Home", "主目录")).clicked() {
+                            self.local_dir =
+                                resolve_default_local_dir(self.hooks.config_dir.as_deref());
                             self.refresh_local_dir();
                         }
-                        if let Some(file_path) = upload_local {
-                            self.start_upload_file(file_path);
+                        if ui
+                            .button(lang.tr("Unduhan", "Downloads", "下载"))
+                            .clicked()
+                        {
+                            self.local_dir =
+                                resolve_default_download_dir(self.hooks.config_dir.as_deref());
+                            self.refresh_local_dir();
                         }
-                    }
-                }
-
-                // Active & recent transfer progress list
-                if !self.transfers.is_empty() {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Status Transfer").strong());
-                        if ui.small_button("Bersihkan").clicked() {
-                            self.transfers.retain(|t| !t.done);
+                        if let Some(parent) = self.local_dir.parent().map(|p| p.to_path_buf()) {
+                            if ui
+                                .button(lang.tr("↑ Naik", "↑ Up", "↑ 上一级"))
+                                .clicked()
+                            {
+                                self.local_dir = parent;
+                                self.refresh_local_dir();
+                            }
+                        }
+                        if ui
+                            .button(lang.tr("Muat Ulang", "Refresh", "刷新"))
+                            .clicked()
+                        {
+                            self.refresh_local_dir();
                         }
                     });
+
+                    ui.horizontal(|ui| {
+                        let path_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.local_path_input)
+                                .desired_width((max_w - 90.0).max(120.0))
+                                .hint_text(lang.tr(
+                                    "Path folder/file lokal...",
+                                    "Local folder/file path...",
+                                    "本地文件夹/文件路径...",
+                                )),
+                        );
+                        self.frame_text_edit_focused |= path_resp.has_focus();
+                        if ui.button(lang.tr("Buka", "Open", "打开")).clicked()
+                            || (path_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        {
+                            let p = PathBuf::from(self.local_path_input.trim());
+                            if p.is_file() {
+                                self.start_upload_file(p);
+                            } else {
+                                self.local_dir = p;
+                                self.refresh_local_dir();
+                            }
+                        }
+                    });
+
+                    if let Some(err) = &self.local_list_error {
+                        ui.colored_label(egui::Color32::from_rgb(240, 95, 95), err);
+                    }
+
+                    let mut nav_local: Option<PathBuf> = None;
+                    let mut upload_local: Option<PathBuf> = None;
+
                     egui::ScrollArea::vertical()
-                        .id_salt("cfrd_transfers_scroll")
-                        .max_height(110.0)
+                        .id_salt("cfrd_local_files_scroll")
+                        .max_height(list_h)
                         .show(ui, |ui| {
-                            for tr in &self.transfers {
-                                let dir_tag = if tr.is_upload { "↑ Upload" } else { "↓ Unduh" };
-                                let frac = if tr.total == 0 {
-                                    if tr.done { 1.0 } else { 0.0 }
-                                } else {
-                                    (tr.transferred as f32 / tr.total as f32).clamp(0.0, 1.0)
-                                };
-                                ui.label(format!(
-                                    "{dir_tag}: {} ({} / {})",
-                                    tr.file_name,
-                                    format_bytes(tr.transferred),
-                                    format_bytes(tr.total)
-                                ));
-                                if !tr.done {
-                                    ui.add(
-                                        egui::ProgressBar::new(frac)
-                                            .show_percentage()
-                                            .animate(true),
-                                    );
-                                } else if let Some(err) = &tr.error {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(240, 95, 95),
-                                        format!("Gagal: {err}"),
-                                    );
-                                } else if let Some(saved) = &tr.saved_path {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(100, 215, 140),
-                                        format!("Selesai -> {saved}"),
-                                    );
-                                }
+                            for entry in &self.local_entries {
+                                ui.horizontal(|ui| {
+                                    let full = self.local_dir.join(&entry.name);
+                                    if entry.is_dir {
+                                        if ui.button(format!("[DIR] {}", entry.name)).clicked() {
+                                            nav_local = Some(full);
+                                        }
+                                    } else {
+                                        ui.label(&entry.name);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button(lang.tr(
+                                                        "Unggah",
+                                                        "Upload",
+                                                        "上传",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    upload_local = Some(full);
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(format_bytes(entry.size))
+                                                        .small()
+                                                        .color(egui::Color32::GRAY),
+                                                );
+                                            },
+                                        );
+                                    }
+                                });
                             }
                         });
+
+                    if let Some(dir) = nav_local {
+                        self.local_dir = dir;
+                        self.refresh_local_dir();
+                    }
+                    if let Some(file_path) = upload_local {
+                        self.start_upload_file(file_path);
+                    }
                 }
-            });
+            }
+
+            // Active & recent transfer progress list
+            if !self.transfers.is_empty() {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(lang.tr(
+                            "Status Transfer",
+                            "Transfer Status",
+                            "传输状态",
+                        ))
+                        .strong(),
+                    );
+                    if ui
+                        .small_button(lang.tr("Bersihkan", "Clear", "清除"))
+                        .clicked()
+                    {
+                        self.transfers.retain(|t| !t.done);
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("cfrd_transfers_scroll")
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        for tr in &self.transfers {
+                            let dir_tag = if tr.is_upload {
+                                lang.tr("↑ Unggah", "↑ Upload", "↑ 上传")
+                            } else {
+                                lang.tr("↓ Unduh", "↓ Download", "↓ 下载")
+                            };
+                            let frac = if tr.total == 0 {
+                                if tr.done { 1.0 } else { 0.0 }
+                            } else {
+                                (tr.transferred as f32 / tr.total as f32).clamp(0.0, 1.0)
+                            };
+                            ui.label(format!(
+                                "{dir_tag}: {} ({} / {})",
+                                tr.file_name,
+                                format_bytes(tr.transferred),
+                                format_bytes(tr.total)
+                            ));
+                            if !tr.done {
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .show_percentage()
+                                        .animate(true),
+                                );
+                            } else if let Some(err) = &tr.error {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(240, 95, 95),
+                                    format!(
+                                        "{}: {err}",
+                                        lang.tr("Gagal", "Failed", "失败")
+                                    ),
+                                );
+                            } else if let Some(saved) = &tr.saved_path {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(100, 215, 140),
+                                    format!(
+                                        "{} -> {saved}",
+                                        lang.tr("Selesai", "Completed", "完成")
+                                    ),
+                                );
+                            }
+                        }
+                    });
+            }
+        });
 
         self.show_file_panel = open;
     }

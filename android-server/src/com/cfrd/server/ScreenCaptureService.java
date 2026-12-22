@@ -64,8 +64,19 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
     }
 
     private static volatile boolean sRunning = false;
-    private static volatile String sStatusText = "Server belum berjalan";
+    private static volatile String sStatusText = "";
     private static volatile String sWsUrl = "";
+
+    private String tr(String idStr, String enStr, String zhStr) {
+        String l = "id";
+        try {
+            l = getSharedPreferences(MainActivity.PREFS_NAME, MODE_PRIVATE).getString("language", "id");
+        } catch (Exception ignored) {
+        }
+        if ("en".equals(l)) return enStr;
+        if ("zh".equals(l)) return zhStr;
+        return idStr;
+    }
     private static volatile String sTailscaleUrl = "";
     private static volatile String sLanUrl = "";
     private static volatile String sPassword = "";
@@ -176,7 +187,10 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
             String publicUrl = intent.getStringExtra(EXTRA_PUBLIC_URL);
 
             if (resultData == null) {
-                publishState(false, "Izin rekam layar dibatalkan", "", "", "", "");
+                publishState(false, tr(
+                        "Izin rekam layar dibatalkan",
+                        "Screen capture permission cancelled",
+                        "屏幕录制权限已取消"), "", "", "", "");
                 stopSelf();
                 return START_NOT_STICKY;
             }
@@ -191,7 +205,10 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
             // CRITICAL Android 14+ rule: MUST call startForeground(..., MEDIA_PROJECTION)
             // BEFORE calling getMediaProjection(resultCode, resultData).
             createNotificationChannel();
-            Notification notif = buildNotification("Memulai server remote desktop...");
+            Notification notif = buildNotification(tr(
+                    "Memulai server remote desktop...",
+                    "Starting remote desktop server...",
+                    "正在启动远程桌面服务器..."));
             if (Build.VERSION.SDK_INT >= 29) {
                 startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
             } else {
@@ -234,14 +251,20 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
 
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         if (mpm == null) {
-            publishState(false, "MediaProjection tidak tersedia di perangkat ini", "", "", "", "");
+            publishState(false, tr(
+                    "MediaProjection tidak tersedia di perangkat ini",
+                    "MediaProjection is unavailable on this device",
+                    "此设备不支持 MediaProjection"), "", "", "", "");
             stopSelf();
             return;
         }
 
         mediaProjection = mpm.getMediaProjection(resultCode, resultData);
         if (mediaProjection == null) {
-            publishState(false, "Gagal mendapatkan izin MediaProjection", "", "", "", "");
+            publishState(false, tr(
+                    "Gagal mendapatkan izin MediaProjection",
+                    "Failed to obtain MediaProjection permission",
+                    "无法获取 MediaProjection 权限"), "", "", "", "");
             stopSelf();
             return;
         }
@@ -288,7 +311,10 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
                 this);
 
         if (!ok) {
-            publishState(false, "Gagal menjalankan engine Rust server", "", "", "", "");
+            publishState(false, tr(
+                    "Gagal menjalankan engine Rust server",
+                    "Failed to start Rust server engine",
+                    "启动 Rust 服务器引擎失败"), "", "", "", "");
             stopCaptureAndServer();
             stopSelf();
             return;
@@ -431,7 +457,10 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
     private void stopCaptureAndServer() {
         NativeServer.nativeStopServer();
         stopCaptureResourcesOnly();
-        publishState(false, "Server dihentikan", "", sTailscaleUrl, "", sPassword);
+        publishState(false, tr(
+                "Server dihentikan",
+                "Server stopped",
+                "服务器已停止"), "", sTailscaleUrl, "", sPassword);
     }
 
     private void acquireWakeLock() {
@@ -461,7 +490,10 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
                     CHANNEL_ID,
                     "CFRD Remote Desktop Server",
                     NotificationManager.IMPORTANCE_LOW);
-            ch.setDescription("Notifikasi layanan berbagi layar & remote control CFRD");
+            ch.setDescription(tr(
+                    "Notifikasi layanan berbagi layar & remote control CFRD",
+                    "CFRD screen sharing & remote control service notification",
+                    "CFRD 屏幕共享与远程控制服务通知"));
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) {
                 nm.createNotificationChannel(ch);
@@ -485,12 +517,13 @@ public class ScreenCaptureService extends Service implements NativeServer.Server
                 : new Notification.Builder(this);
 
         return builder
-                .setContentTitle("CFRD Server Aktif")
+                .setContentTitle(tr("CFRD Server Aktif", "CFRD Server Running", "CFRD 服务器运行中"))
                 .setContentText(text)
                 .setSmallIcon(R.drawable.ic_launcher)
                 .setContentIntent(openPi)
                 .setOngoing(true)
-                .addAction(new Notification.Action.Builder(0, "Hentikan", stopPi).build())
+                .addAction(new Notification.Action.Builder(
+                        0, tr("Hentikan", "Stop", "停止"), stopPi).build())
                 .build();
     }
 
