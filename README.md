@@ -18,8 +18,26 @@ Both **Server** (host to be controlled) and **Client** (viewer/controller) are s
 
 ---
 
+## Security & Privacy First
+
+CFRD is designed from the ground up for secure remote access without exposing your network:
+
+| Security Layer | Protection Implemented in CFRD |
+|---|---|
+| **Zero Open Ports / No Public IP** | Server binds locally (`127.0.0.1:8443`) behind an outbound **Cloudflare Tunnel**, or exclusively to your private **Tailscale** IP (`100.64.0.0/10`) — never exposed to your router or public Internet. |
+| **Transport Encryption** | Full TLS (`wss://`) over Cloudflare Tunnel / Tailscale Serve, or kernel-grade **WireGuard** encryption on Tailscale Direct P2P. |
+| **Zero-Knowledge Password Auth (Protocol v2)** | **PBKDF2-HMAC-SHA256 (60,000 iterations)** challenge-response with a fresh 32-byte cryptographic nonce per connection and constant-time comparison. Your password is **never transmitted in plaintext** and **never stored on disk**. |
+| **Brute-Force & Resource Protection** | Per-IP auth rate limiter (blocks IP for 60 s after 5 failed attempts), 10 s auth handshake timeout, max 5 PAM unlock attempts per session, and a 32 concurrent connection semaphore cap. |
+| **File Transfer Confinement** | All remote file operations are strictly confined to a canonicalized root (`--file-root`), blocking `../` and symlink traversal, or can be disabled completely (`--disable-file-transfer`). |
+| **Zero Telemetry & Full Transparency** | 100% open-source Rust codebase (MIT License). No tracking, no mandatory central server, and optional **Cloudflare Access Zero Trust** (`CF-Access-Client-Id` / `Secret`) support on top. |
+
+> See [Security Model (Protocol v2)](#security-model-protocol-v2) below for full technical details.
+
+---
+
 ## Table of Contents
 
+- [Security & Privacy First](#security--privacy-first)
 - [Architecture](#architecture)
 - [Key Features](#key-features)
 - [Platform Support & Downloads](#platform-support--downloads)
@@ -62,7 +80,12 @@ Both **Server** (host to be controlled) and **Client** (viewer/controller) are s
 
 ## Key Features
 
-- **Multilanguage UI (`ID` | `EN` | `中文`)**: Instant language switcher across Desktop Client, Android Client, and Android Server APK with automatic OS CJK font loading.
+- **Multi-Tab Client Sessions & Server Session Policies (`v0.6.0`)**:
+  - Open and switch between **multiple remote servers simultaneously** via live session tabs (`+ Tab`) inside one Client window (Desktop & Android) without disconnecting active hosts.
+  - Optional server session expiration (`--session-timeout <min>`), inactivity auto-disconnect (`--idle-timeout <min>`), and configurable concurrent client cap (`--max-sessions <1..64>`).
+- **Pure-Gesture Android Touchscreen & In-App Guide (`v0.6.0`)**:
+  - Mode-free direct touchscreen controls (1-finger tap/double-tap/long-press/drag, 2-finger tap right-click, 2-finger scroll with anti-pinch lock, pinch-zoom, zoomed 1-finger pan, 3-finger keyboard, 4-finger/top-edge toolbar) plus a built-in multilingual **Usage & Gesture Guide (`?`)**.
+- **Multilanguage UI (`ID` | `EN` | `中文`)**: Instant 100% language switcher across Desktop Client, Android Client, and Android Server APK with automatic OS CJK font loading.
 - **Start on OS Boot (Auto-Start)**: 1-command server auto-start installer (`--install-autostart`, `--uninstall-autostart`, `--autostart-status`) supporting **Ubuntu (`systemd --user`)**, **Windows (Startup Registry + hidden launcher)**, **macOS (`LaunchAgent`)**, plus **Android Boot Receiver** toggle in `CFRD Server` APK.
 - **Unified Hideable Toolbar, Floating D-Pad & Dynamic Viewport Scaling**:
   - Compact single-row scrollable HUD combining all controls; hide/show via `▲`, `Ctrl+Shift+H` (desktop), or top-edge swipe-down / 4-finger tap (Android) with an auto-fading hint notification.

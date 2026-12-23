@@ -1,4 +1,4 @@
-# Complete User Manual — CFRD v0.5.0
+# Complete User Manual — CFRD v0.6.0
 
 **Language:** **English** | [Bahasa Indonesia](USER_MANUAL.id.md) | [Back to README](../README.md)
 
@@ -36,7 +36,7 @@ CFRD consists of two applications:
 - **Server (`cfrd-server` / `CFRD Server` APK)**: runs on the device **you want to view and control**.
 - **Client (`cfrd-client` / `CFRD Remote` APK)**: runs on the device **you use to connect and control**.
 
-> **Version Compatibility:** `v0.4.0+` uses **Protocol v2** (PBKDF2-HMAC-SHA256). Make sure both Server and Client are running **`v0.4.0+` (recommended `v0.5.0`)**.
+> **Version Compatibility:** `v0.4.0+` uses **Protocol v2** (PBKDF2-HMAC-SHA256). Make sure both Server and Client are running **`v0.4.0+` (recommended `v0.6.0`)**.
 
 ### Transport Comparison
 
@@ -52,7 +52,9 @@ CFRD consists of two applications:
 
 ## 2. Server Setup & Operation
 
-Download the latest release (`v0.5.0`) from [**GitHub Releases**](https://github.com/adinainggolan/cfrd-remote-desktop/releases/latest).
+Download the latest release (`v0.6.0`) from [**GitHub Releases**](https://github.com/adinainggolan/cfrd-remote-desktop/releases/latest).
+
+> **Session Timeout & Multi-Session (`v0.6.0`):** On **Server**, set optional `--session-timeout <min>` (max duration), `--idle-timeout <min>` (inactivity disconnect), and `--max-sessions <1..64>`. On **Client**, click **`+ Tab`** in the toolbar to connect to multiple servers simultaneously.
 
 > **Auto-Start on Boot (`v0.5.0`):** On **Ubuntu, Windows, or macOS**, run `cfrd-server --password "StrongPassword123!" --tunnel tailscale --install-autostart` to register automatic startup on OS boot (check status with `--autostart-status`, remove with `--uninstall-autostart`). On **Android Server APK**, enable the **Start on Boot** checkbox.
 

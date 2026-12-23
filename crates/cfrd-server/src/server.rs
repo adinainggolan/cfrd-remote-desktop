@@ -77,6 +77,23 @@ impl AuthRateLimiter {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SessionPolicy {
+    pub max_sessions: usize,
+    pub session_timeout: Option<Duration>,
+    pub idle_timeout: Option<Duration>,
+}
+
+impl Default for SessionPolicy {
+    fn default() -> Self {
+        Self {
+            max_sessions: MAX_CONCURRENT_CONNECTIONS,
+            session_timeout: None,
+            idle_timeout: None,
+        }
+    }
+}
+
 pub struct SharedServerState {
     pub password: String,
     pub hostname: String,
@@ -87,6 +104,7 @@ pub struct SharedServerState {
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub locked_rx: watch::Receiver<bool>,
     pub file_policy: FilePolicy,
+    pub session_policy: SessionPolicy,
     auth_limiter: AuthRateLimiter,
 }
 
@@ -97,13 +115,14 @@ pub async fn run_ws_server(
     default_settings: StreamSettings,
     locked_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    run_ws_server_with_file_policy(
+    run_ws_server_with_policies(
         listener,
         password,
         display,
         default_settings,
         locked_rx,
         FilePolicy::default(),
+        SessionPolicy::default(),
     )
     .await
 }
@@ -115,6 +134,27 @@ pub async fn run_ws_server_with_file_policy(
     default_settings: StreamSettings,
     locked_rx: watch::Receiver<bool>,
     file_policy: FilePolicy,
+) -> Result<()> {
+    run_ws_server_with_policies(
+        listener,
+        password,
+        display,
+        default_settings,
+        locked_rx,
+        file_policy,
+        SessionPolicy::default(),
+    )
+    .await
+}
+
+pub async fn run_ws_server_with_policies(
+    listener: TcpListener,
+    password: String,
+    display: DisplayHandle,
+    default_settings: StreamSettings,
+    locked_rx: watch::Receiver<bool>,
+    file_policy: FilePolicy,
+    session_policy: SessionPolicy,
 ) -> Result<()> {
     let host = std::env::var("CFRD_HOSTNAME")
         .ok()
@@ -137,6 +177,7 @@ pub async fn run_ws_server_with_file_policy(
             }
         });
 
+    let max_sessions = session_policy.max_sessions.clamp(1, 64);
     let state = Arc::new(SharedServerState {
         password,
         hostname: host,
@@ -147,9 +188,13 @@ pub async fn run_ws_server_with_file_policy(
         input_tx: display.input_tx,
         locked_rx,
         file_policy,
+        session_policy: SessionPolicy {
+            max_sessions,
+            ..session_policy
+        },
         auth_limiter: AuthRateLimiter::default(),
     });
-    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let conn_sem = Arc::new(Semaphore::new(max_sessions));
 
     loop {
         let (stream, peer) = listener.accept().await.context("TCP accept failed")?;
@@ -433,6 +478,10 @@ async fn handle_ws_session(
     let mut remote_ctrl_down = false;
     let mut pending_clip_read: Option<Instant> = None;
     let mut unlock_failures: u32 = 0;
+    let session_started = Instant::now();
+    let mut last_activity = Instant::now();
+    let session_timeout = state.session_policy.session_timeout;
+    let idle_timeout = state.session_policy.idle_timeout;
 
     let session_result: Result<()> = loop {
         // Dispatch next encode job immediately if idle, unlocked, FPS interval met, and ACK window open
@@ -492,6 +541,7 @@ async fn handle_ws_session(
                     Some(Ok(Message::Binary(bytes))) => {
                         match ClientMessage::from_bytes(&bytes) {
                             Ok(ClientMessage::Input(ev)) => {
+                                last_activity = Instant::now();
                                 match &ev {
                                     InputEvent::Key {
                                         code:
@@ -523,6 +573,7 @@ async fn handle_ws_session(
                                 }
                             }
                             Ok(ClientMessage::UpdateSettings(settings)) => {
+                                last_activity = Instant::now();
                                 let clamped = settings.clamped();
                                 if clamped != client_settings {
                                     info!(
@@ -549,11 +600,13 @@ async fn handle_ws_session(
                                 force_keyframe = true;
                             }
                             Ok(ClientMessage::SetClientViewport { width, height }) => {
+                                last_activity = Instant::now();
                                 info!("Client '{client_name}' adapted viewport resolution cap: {width}x{height}");
                                 let _ = enc_job_tx.send(EncodeJob::SetViewport(width, height));
                                 force_keyframe = true;
                             }
                             Ok(ClientMessage::LockSession) => {
+                                last_activity = Instant::now();
                                 info!("Client '{client_name}' requested Ubuntu screen lock");
                                 let _ = state.input_tx.send(InputEvent::ReleaseAllKeys);
                                 if let Err(err) = crate::session::lock_screen().await {
@@ -713,6 +766,43 @@ async fn handle_ws_session(
             }
 
             _ = tick.tick() => {
+                // Enforce optional session max duration & inactivity timeouts
+                if let Some(max_dur) = session_timeout {
+                    if session_started.elapsed() >= max_dur {
+                        let reason = format!(
+                            "Session expired (max duration {}m reached). Please reconnect.",
+                            max_dur.as_secs().div_ceil(60).max(1)
+                        );
+                        info!("Client '{client_name}' ({peer}) disconnected: {reason}");
+                        let _ = ws_tx
+                            .send(Message::Close(Some(
+                                tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                    code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                                    reason: reason.into(),
+                                },
+                            )))
+                            .await;
+                        break Ok(());
+                    }
+                }
+                if let Some(idle_dur) = idle_timeout {
+                    if last_activity.elapsed() >= idle_dur {
+                        let reason = format!(
+                            "Session disconnected due to inactivity timeout ({}m).",
+                            idle_dur.as_secs().div_ceil(60).max(1)
+                        );
+                        info!("Client '{client_name}' ({peer}) disconnected: {reason}");
+                        let _ = ws_tx
+                            .send(Message::Close(Some(
+                                tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                    code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                                    reason: reason.into(),
+                                },
+                            )))
+                            .await;
+                        break Ok(());
+                    }
+                }
                 if let Some(due) = pending_clip_read {
                     if Instant::now() >= due {
                         pending_clip_read = None;
@@ -745,6 +835,83 @@ fn can_send(sent_seq: u64, acked_seq: u64, last_send_time: Instant) -> bool {
 mod tests {
     use super::*;
     use cfrd_protocol::{compute_auth_response, FrameEncoding, KeyCode, VideoCodec};
+
+    #[tokio::test]
+    async fn e2e_session_timeout_and_max_sessions_policy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let display = crate::backend::dummy::start().await.unwrap();
+        let (_locked_tx, locked_rx) = watch::channel(false);
+
+        let policy = SessionPolicy {
+            max_sessions: 1,
+            session_timeout: Some(Duration::from_millis(120)),
+            idle_timeout: None,
+        };
+        let srv = tokio::spawn(async move {
+            let _ = run_ws_server_with_policies(
+                listener,
+                "secret-pass".into(),
+                display,
+                StreamSettings::default(),
+                locked_rx,
+                FilePolicy::default(),
+                policy,
+            )
+            .await;
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let (mut ws1, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        // Authenticate client 1
+        let msg = match ws1.next().await.unwrap().unwrap() {
+            Message::Binary(b) => ServerMessage::from_bytes(&b).unwrap(),
+            other => panic!("unexpected {other:?}"),
+        };
+        let nonce = match msg {
+            ServerMessage::AuthChallenge { nonce, .. } => nonce,
+            other => panic!("unexpected {other:?}"),
+        };
+        let resp = ClientMessage::AuthResponse {
+            protocol_version: PROTOCOL_VERSION,
+            response: compute_auth_response("secret-pass", &nonce),
+            client_name: "timeout-tester".into(),
+        };
+        ws1.send(Message::Binary(resp.to_bytes().unwrap()))
+            .await
+            .unwrap();
+        let auth_res = match ws1.next().await.unwrap().unwrap() {
+            Message::Binary(b) => ServerMessage::from_bytes(&b).unwrap(),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(matches!(auth_res, ServerMessage::AuthResult { ok: true, .. }));
+
+        // While client 1 holds the only permit (max_sessions=1), a 2nd connection is dropped
+        let second_attempt = tokio_tungstenite::connect_async(&url).await;
+        assert!(second_attempt.is_err());
+
+        // Client 1 receives CloseFrame once 120ms session_timeout expires
+        let mut saw_expiry_close = false;
+        let deadline = tokio::time::sleep(Duration::from_secs(2));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => break,
+                item = ws1.next() => {
+                    match item {
+                        Some(Ok(Message::Close(Some(frame)))) if frame.reason.contains("Session expired") => {
+                            saw_expiry_close = true;
+                            break;
+                        }
+                        None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(saw_expiry_close, "expected server CloseFrame on session expiration");
+        srv.abort();
+    }
 
     #[tokio::test]
     async fn e2e_ws_auth_h264_and_delta_tiles_roundtrip() {

@@ -18,8 +18,26 @@ Baik **Server** (perangkat yang di-remote) maupun **Client** (perangkat pengenda
 
 ---
 
+## Keamanan & Privasi Utama
+
+CFRD dirancang sejak awal untuk akses remote yang aman tanpa mengekspos jaringan lokal Anda:
+
+| Lapisan Keamanan | Proteksi yang Diterapkan di CFRD |
+|---|---|
+| **Tanpa Port Terbuka / Tanpa IP Publik** | Server hanya mendengarkan secara lokal (`127.0.0.1:8443`) di balik koneksi keluar **Cloudflare Tunnel**, atau eksklusif di IP privat **Tailscale** (`100.64.0.0/10`) — tidak pernah membuka port di router/internet publik. |
+| **Enkripsi Transport Penuh** | Menggunakan enkripsi TLS (`wss://`) di Cloudflare Tunnel / Tailscale Serve, atau enkripsi **WireGuard** langsung di Tailscale Direct P2P. |
+| **Autentikasi Tanpa Kirim Password (Protokol v2)** | Challenge-response **PBKDF2-HMAC-SHA256 (60.000 iterasi)** dengan nonce kriptografis 32-byte baru di setiap koneksi dan verifikasi *constant-time*. Password **tidak pernah dikirim dalam teks biasa** dan **tidak disimpan di disk**. |
+| **Proteksi Brute-Force & Limit Koneksi** | Pembatasan otomatis per-IP (blokir 60 detik setelah 5 kali gagal login), timeout handshake 10 detik, batas 5 kali percobaan unlock PAM per sesi, dan batas maksimal 32 koneksi simultan. |
+| **Isolasi Transfer File** | Semua akses file dibatasi ketat ke folder akar terkanonisasi (`--file-root`) untuk mencegah celah *path traversal* (`../`/symlink), atau dapat dimatikan total (`--disable-file-transfer`). |
+| **Tanpa Telemetri & 100% Open Source** | Kode Rust terbuka penuh (Lisensi MIT), tanpa pelacakan, tanpa server pihak ketiga wajib, serta mendukung lapisan tambahan **Cloudflare Access Zero Trust** (`CF-Access-Client-Id` / `Secret`). |
+
+> Lihat detail teknis lengkap di bagian [Model Keamanan (Protokol v2)](#model-keamanan-protokol-v2) di bawah.
+
+---
+
 ## Daftar Isi
 
+- [Keamanan & Privasi Utama](#keamanan--privasi-utama)
 - [Arsitektur](#arsitektur)
 - [Fitur Utama](#fitur-utama)
 - [Dukungan Platform & Unduhan](#dukungan-platform--unduhan)
@@ -62,7 +80,12 @@ Baik **Server** (perangkat yang di-remote) maupun **Client** (perangkat pengenda
 
 ## Fitur Utama
 
-- **Multibahasa (`ID` | `EN` | `中文`)**: Pengganti bahasa instan (Bahasa Indonesia, English, 中文) di Client Desktop, Android Client, dan Android Server APK lengkap dengan pemuat font CJK otomatis.
+- **Multisesi Tab di Client & Masa Berlaku Sesi di Server (`v0.6.0`)**:
+  - Buka dan berpindah antar **banyak server sekaligus lewat Tab (`+ Sesi`)** dalam 1 aplikasi Client (Desktop & Android) tanpa memutus koneksi server lainnya.
+  - Kontrol masa berlaku sesi opsional di server: batas durasi maksimal (`--session-timeout <menit>`), auto-putus saat idle (`--idle-timeout <menit>`), dan batas jumlah client simultan (`--max-sessions <1..64>`).
+- **Touchscreen Gestur Murni Android & Panduan Bawaan (`v0.6.0`)**:
+  - Kontrol touchscreen 100% berbasis gestur tanpa tombol mode di menu bar (ketuk/double-tap/tahan 1 jari, ketuk 2 jari klik kanan, geser 2 jari scroll anti-jitter, cubit zoom, pan 1 jari saat zoom, ketuk 3 jari keyboard) lengkap dengan **Panduan Penggunaan & Gestur (`?`)** di dalam aplikasi.
+- **Multibahasa 100% (`ID` | `EN` | `中文`)**: Pengganti bahasa instan menyeluruh (Bahasa Indonesia, English, 中文) di Client Desktop, Android Client, dan Android Server APK lengkap dengan pemuat font CJK otomatis.
 - **Start on OS Boot (Mulai Otomatis Saat Startup)**: 1 perintah untuk memasang auto-start server (`--install-autostart`, `--uninstall-autostart`, `--autostart-status`) di **Ubuntu (`systemd --user`)**, **Windows (Registry Startup)**, **macOS (`LaunchAgent`)**, serta checkbox **Start on Boot** di **Android Server APK**.
 - **Toolbar Gabungan Bisa Disembunyikan, D-Pad & Resolusi Adaptif**:
   - Toolbar tunggal 1 baris yang bisa digeser kanan-kiri; sembunyikan/munculkan lewat tombol `▲`, pintasan `Ctrl+Shift+H` (desktop), atau geser dari tepi atas / tap 4 jari (Android) lengkap dengan notifikasi panduan otomatis.

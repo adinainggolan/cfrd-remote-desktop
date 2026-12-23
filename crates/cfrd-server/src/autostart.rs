@@ -30,6 +30,18 @@ fn build_server_args(cfg: &ServerConfig) -> Vec<String> {
     if cfg.disable_file_transfer {
         args.push("--disable-file-transfer".into());
     }
+    if cfg.session_timeout_mins > 0 {
+        args.push("--session-timeout".into());
+        args.push(cfg.session_timeout_mins.to_string());
+    }
+    if cfg.idle_timeout_mins > 0 {
+        args.push("--idle-timeout".into());
+        args.push(cfg.idle_timeout_mins.to_string());
+    }
+    if cfg.max_sessions != 32 {
+        args.push("--max-sessions".into());
+        args.push(cfg.max_sessions.clamp(1, 64).to_string());
+    }
     args
 }
 
@@ -384,6 +396,9 @@ mod tests {
             scale: 100,
             file_root: None,
             disable_file_transfer: false,
+            session_timeout_mins: 0,
+            idle_timeout_mins: 0,
+            max_sessions: 32,
             install_autostart: false,
             uninstall_autostart: false,
             autostart_status: false,

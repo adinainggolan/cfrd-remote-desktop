@@ -1,4 +1,4 @@
-# Panduan Pengguna Lengkap — CFRD v0.5.0
+# Panduan Pengguna Lengkap — CFRD v0.6.0
 
 **Bahasa:** [English](USER_MANUAL.md) | **Bahasa Indonesia** | [Kembali ke README](../README.id.md)
 
@@ -36,7 +36,7 @@ CFRD terdiri dari dua aplikasi terpisah:
 - **Server (`cfrd-server` / `CFRD Server` APK)**: dipasang di perangkat **yang ingin dikendalikan**.
 - **Client (`cfrd-client` / `CFRD Remote` APK)**: dipasang di perangkat **yang Anda pegang untuk mengendalikan**.
 
-> **Penting:** Mulai versi `v0.4.0` ke atas, CFRD memakai **Protocol v2** (PBKDF2-HMAC-SHA256). Pastikan Server dan Client sama-sama versi **`v0.4.0+` (disarankan `v0.5.0`)**.
+> **Penting:** Mulai versi `v0.4.0` ke atas, CFRD memakai **Protocol v2** (PBKDF2-HMAC-SHA256). Pastikan Server dan Client sama-sama versi **`v0.4.0+` (disarankan `v0.6.0`)**.
 
 ### Perbandingan Jalur Koneksi
 
@@ -52,7 +52,9 @@ CFRD terdiri dari dua aplikasi terpisah:
 
 ## 2. Panduan Instalasi & Menjalankan Server
 
-Unduh binary versi terbaru (`v0.5.0`) dari halaman [**GitHub Releases**](https://github.com/adinainggolan/cfrd-remote-desktop/releases/latest).
+Unduh binary versi terbaru (`v0.6.0`) dari halaman [**GitHub Releases**](https://github.com/adinainggolan/cfrd-remote-desktop/releases/latest).
+
+> **Masa Berlaku Sesi & Multisesi (`v0.6.0`):** Di **Server**, Anda dapat mengatur `--session-timeout <menit>` (batas durasi), `--idle-timeout <menit>` (putus otomatis saat idle), dan `--max-sessions <1..64>`. Di **Client**, klik **`+ Sesi`** pada toolbar untuk membuka banyak server sekaligus lewat tab.
 
 > **Mulai Otomatis Saat OS Boot (`v0.5.0`):** Di **Ubuntu, Windows, atau macOS**, jalankan `cfrd-server --password "PasswordKuat123!" --tunnel tailscale --install-autostart` untuk mendaftarkan auto-start saat perangkat menyala (cek dengan `--autostart-status`, hapus dengan `--uninstall-autostart`). Di **Android Server APK**, cukup centang **Start on Boot**.
 

@@ -955,9 +955,11 @@ async fn run_session(
                                 )
                                 .to_string()
                             });
+                        let expired_or_idle = reason.contains("Session expired")
+                            || reason.contains("inactivity timeout");
                         let _ = event_tx.send(NetworkEvent::Disconnected {
                             reason,
-                            auth_rejected: false,
+                            auth_rejected: expired_or_idle,
                             user_requested: false,
                         });
                         repaint_ctx.request_repaint();

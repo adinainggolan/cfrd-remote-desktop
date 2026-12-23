@@ -980,7 +980,7 @@ public class MainActivity extends Activity implements ScreenCaptureService.Statu
             }
         } catch (Exception ignored) {
         }
-        return "0.5.1";
+        return "0.6.0";
     }
 
     private void openUrl(String url) {

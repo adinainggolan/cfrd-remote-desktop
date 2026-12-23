@@ -18,7 +18,7 @@ assignees: ''
 
 ### Environment
 - **App / Component**: (Server / Client)
-- **Version**: (e.g. `v0.5.0`)
+- **Version**: (e.g. `v0.6.0`)
 - **Server OS**: (Ubuntu / Windows / macOS / Android)
 - **Client OS**: (Windows / Ubuntu / macOS / Android)
 - **Tunnel Mode**: (Cloudflare Quick / Cloudflare Named / Tailscale Direct / LAN)

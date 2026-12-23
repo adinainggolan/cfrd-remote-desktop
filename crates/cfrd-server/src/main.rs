@@ -88,8 +88,23 @@ async fn main() -> Result<()> {
         root: cfg.file_root.clone(),
         disabled: cfg.disable_file_transfer,
     };
+    let session_policy = server::SessionPolicy {
+        max_sessions: cfg.max_sessions,
+        session_timeout: (cfg.session_timeout_mins > 0)
+            .then(|| std::time::Duration::from_secs(cfg.session_timeout_mins.saturating_mul(60))),
+        idle_timeout: (cfg.idle_timeout_mins > 0)
+            .then(|| std::time::Duration::from_secs(cfg.idle_timeout_mins.saturating_mul(60))),
+    };
     tokio::select! {
-        res = server::run_ws_server_with_file_policy(listener, password, display, initial_settings, locked_rx, file_policy) => {
+        res = server::run_ws_server_with_policies(
+            listener,
+            password,
+            display,
+            initial_settings,
+            locked_rx,
+            file_policy,
+            session_policy,
+        ) => {
             if let Err(err) = res {
                 error!("WebSocket server error: {err:#}");
             }
@@ -156,6 +171,22 @@ fn print_startup_banner(
         println!("  Tailscale Alt   : {alt_url}");
     }
     println!("  Password        : {display_pw}");
+    let sess_ttl = if cfg.session_timeout_mins > 0 {
+        format!("{} min", cfg.session_timeout_mins)
+    } else {
+        "Unlimited".to_string()
+    };
+    let idle_ttl = if cfg.idle_timeout_mins > 0 {
+        format!("{} min", cfg.idle_timeout_mins)
+    } else {
+        "Unlimited".to_string()
+    };
+    println!(
+        "  Sessions        : max {}  |  max duration: {}  |  idle timeout: {}",
+        cfg.max_sessions.clamp(1, 64),
+        sess_ttl,
+        idle_ttl
+    );
     println!("==================================================================");
     println!("  Buka CFRD Client (Windows/macOS/Ubuntu/Android), masukkan URL & Password.");
     println!("  Tekan Ctrl+C untuk menghentikan server dan tunnel.");

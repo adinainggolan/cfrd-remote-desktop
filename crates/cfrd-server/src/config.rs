@@ -120,6 +120,18 @@ pub struct ServerConfig {
     #[arg(long, default_value_t = false, env = "CFRD_DISABLE_FILE_TRANSFER")]
     pub disable_file_transfer: bool,
 
+    /// Maximum authenticated session duration in minutes (0 = unlimited)
+    #[arg(long = "session-timeout", default_value_t = 0, env = "CFRD_SESSION_TIMEOUT_MINS")]
+    pub session_timeout_mins: u64,
+
+    /// Disconnect client automatically after N minutes of input inactivity (0 = unlimited)
+    #[arg(long = "idle-timeout", default_value_t = 0, env = "CFRD_IDLE_TIMEOUT_MINS")]
+    pub idle_timeout_mins: u64,
+
+    /// Maximum simultaneous client sessions allowed on this server (1-64)
+    #[arg(long = "max-sessions", default_value_t = 32, env = "CFRD_MAX_SESSIONS")]
+    pub max_sessions: usize,
+
     /// Install & enable OS auto-start on boot/login (Ubuntu systemd, Windows Registry, macOS LaunchAgent)
     #[arg(long, default_value_t = false)]
     pub install_autostart: bool,

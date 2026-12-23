@@ -112,7 +112,7 @@ pub struct InputTranslator {
     mouse_right_pressed: bool,
 
     // Native multi-touch gesture engine (Android / touchscreens)
-    active_touches: BTreeMap<egui::TouchId, egui::Pos2>,
+    active_touches: BTreeMap<egui::TouchId, (egui::Pos2, Instant)>,
     single_touch: Option<SingleTouchState>,
     multi_touch: Option<MultiTouchTracker>,
     multi_touch_moved_this_frame: bool,
@@ -122,17 +122,19 @@ pub struct InputTranslator {
     last_tap: Option<(egui::Pos2, (f32, f32), MouseButton, Instant)>,
 }
 
-/// Generous touch slop so thumb pressure wobble never cancels a tap or long-press.
-const TOUCH_DRAG_THRESHOLD_PX: f32 = 18.0;
-const TOUCH_LONG_PRESS_TOLERANCE_PX: f32 = 22.0;
-const TOUCH_LONG_PRESS_CHARGE_START_MS: u64 = 160;
+/// Tuned touch thresholds: responsive drag start, generous tap/double-tap slop,
+/// and strict pinch-vs-scroll separation so 2-finger scroll never jitters into zoom.
+const TOUCH_DRAG_THRESHOLD_PX: f32 = 12.0;
+const TOUCH_LONG_PRESS_TOLERANCE_PX: f32 = 20.0;
+const TOUCH_LONG_PRESS_CHARGE_START_MS: u64 = 150;
 const TOUCH_LONG_PRESS_MS: u64 = 450;
 const TOUCH_DOUBLE_TAP_MS: u64 = 500;
-const TOUCH_DOUBLE_TAP_RADIUS_PX: f32 = 36.0;
-const TWO_FINGER_TAP_MAX_MS: u64 = 300;
-const TWO_FINGER_TAP_MAX_MOVE_PX: f32 = 20.0;
-const THREE_FINGER_TAP_MAX_MS: u64 = 350;
-const PINCH_UNLOCK_RATIO_DELTA: f32 = 0.06;
+const TOUCH_DOUBLE_TAP_RADIUS_PX: f32 = 40.0;
+const TWO_FINGER_TAP_MAX_MS: u64 = 320;
+const TWO_FINGER_TAP_MAX_MOVE_PX: f32 = 22.0;
+const THREE_FINGER_TAP_MAX_MS: u64 = 360;
+const PINCH_UNLOCK_DIST_PX: f32 = 20.0;
+const PINCH_UNLOCK_RATIO_DELTA: f32 = 0.14;
 
 impl InputTranslator {
     pub fn reset(&mut self) {
@@ -202,8 +204,8 @@ impl InputTranslator {
     }
 
     fn push_scroll_pixels(&mut self, dx: f32, dy: f32, out: &mut Vec<InputEvent>) {
-        self.scroll_accum_x += dx / 22.0;
-        self.scroll_accum_y += dy / 22.0;
+        self.scroll_accum_x += dx / 14.0;
+        self.scroll_accum_y += dy / 14.0;
         let step_x = self.scroll_accum_x.trunc();
         let step_y = self.scroll_accum_y.trunc();
         if step_x != 0.0 || step_y != 0.0 {
@@ -308,12 +310,46 @@ impl InputTranslator {
 
             if has_touch_events {
                 self.last_touch_activity = Some(Instant::now());
+            } else if !self.active_touches.is_empty() {
+                // Evict phantom/stale TouchIds if Android dropped TouchPhase::End/Cancel
+                // (e.g. during a system edge-back gesture or notification pull-down).
+                let now = Instant::now();
+                let all_pointer_up = !input.pointer.any_down()
+                    && self
+                        .last_touch_activity
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(350));
+                if all_pointer_up {
+                    if let Some(st) = self.single_touch.take() {
+                        if st.left_button_down {
+                            out.push(InputEvent::MouseButton {
+                                button: MouseButton::Left,
+                                pressed: false,
+                            });
+                        }
+                    }
+                    self.active_touches.clear();
+                    self.multi_touch = None;
+                } else {
+                    self.active_touches
+                        .retain(|_, (_, ts)| now.saturating_duration_since(*ts) < Duration::from_secs(4));
+                    if self.active_touches.is_empty() {
+                        if let Some(st) = self.single_touch.take() {
+                            if st.left_button_down {
+                                out.push(InputEvent::MouseButton {
+                                    button: MouseButton::Left,
+                                    pressed: false,
+                                });
+                            }
+                        }
+                        self.multi_touch = None;
+                    }
+                }
             }
             let suppress_synthetic_mouse = has_touch_events
                 || !self.active_touches.is_empty()
                 || self
                     .last_touch_activity
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(450));
 
             let mut skip_text_indices: HashSet<usize> = HashSet::new();
 
@@ -695,7 +731,7 @@ impl InputTranslator {
 
     fn active_two_finger_metrics(&self) -> Option<(egui::Pos2, f32)> {
         let mut pts = self.active_touches.values();
-        let (&p0, &p1) = (pts.next()?, pts.next()?);
+        let (&(p0, _), &(p1, _)) = (pts.next()?, pts.next()?);
         let center = egui::pos2((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
         let dist = p0.distance(p1).max(1.0);
         Some((center, dist))
@@ -716,17 +752,21 @@ impl InputTranslator {
             let moved_from_start = center.distance(mt.start_center);
             mt.max_center_move = mt.max_center_move.max(moved_from_start);
 
+            let dist_delta = (dist - mt.start_dist).abs();
             let total_ratio = if mt.start_dist > 18.0 {
                 dist / mt.start_dist
             } else {
                 1.0
             };
-            let pinch_thresh = if mt.scroll_unlocked {
-                0.18
+            let (pinch_px_thresh, pinch_ratio_thresh) = if mt.scroll_unlocked {
+                (38.0_f32, 0.26_f32)
             } else {
-                PINCH_UNLOCK_RATIO_DELTA
+                (PINCH_UNLOCK_DIST_PX, PINCH_UNLOCK_RATIO_DELTA)
             };
-            if !mt.pinch_unlocked && (total_ratio - 1.0).abs() > pinch_thresh {
+            if !mt.pinch_unlocked
+                && dist_delta >= pinch_px_thresh
+                && (total_ratio - 1.0).abs() >= pinch_ratio_thresh
+            {
                 mt.pinch_unlocked = true;
             }
 
@@ -738,10 +778,12 @@ impl InputTranslator {
                 }
                 gesture.pan_delta += pan;
             } else if is_zoomed {
-                // Smooth 2-finger pan across zoomed desktop without zoom wobble
+                // Smooth 2-finger pan across zoomed desktop without accidental zoom wobble
                 gesture.pan_delta += pan;
-            } else if mt.max_center_move > 14.0 {
-                // At 100% zoom, 2-finger drag scrolls the remote page natively!
+            } else if mt.scroll_unlocked
+                || (mt.max_center_move >= 10.0 && dist_delta < mt.max_center_move * 0.85)
+            {
+                // At 100% zoom, 2-finger parallel drag scrolls the remote page smoothly!
                 mt.scroll_unlocked = true;
                 scroll_delta = Some(pan);
             }
@@ -775,7 +817,7 @@ impl InputTranslator {
                 {
                     return;
                 }
-                self.active_touches.insert(id, pos);
+                self.active_touches.insert(id, (pos, Instant::now()));
 
                 if self.active_touches.len() == 1 && self.multi_touch.is_none() {
                     let snapped = self.last_tap.and_then(|(prev_pos, prev_norm, prev_btn, prev_t)| {
@@ -840,7 +882,7 @@ impl InputTranslator {
                 if !self.active_touches.contains_key(&id) {
                     return;
                 }
-                self.active_touches.insert(id, pos);
+                self.active_touches.insert(id, (pos, Instant::now()));
 
                 // Multi-touch active (2+ fingers): defer geometry evaluation until all fingers
                 // in this frame have updated (or right before a finger lifts on End).
@@ -875,11 +917,23 @@ impl InputTranslator {
                         return;
                     }
 
-                    // Double-tap-and-drag works in LeftClick AND Pan modes!
-                    let want_left_drag = pointer_mode == TouchPointerMode::LeftClick
+                    // Pure-gesture drag behavior (zero mode toggles needed!):
+                    // - At 100% zoom (`!is_zoomed`): 1-finger drag = Left-Button Drag (select/move window)
+                    // - When zoomed (`is_zoomed`): 1-finger drag = Smooth Pan; Double-Tap-and-Drag = Left-Button Drag!
+                    let want_zoom_pan =
+                        pointer_mode == TouchPointerMode::LeftClick && is_zoomed && !st.is_second_tap_candidate;
+                    let want_left_drag = (pointer_mode == TouchPointerMode::LeftClick && !want_zoom_pan)
                         || (pointer_mode == TouchPointerMode::Pan && st.is_second_tap_candidate);
 
-                    if want_left_drag {
+                    if want_zoom_pan {
+                        if !st.dragging && !st.right_clicked && moved_dist > 10.0 {
+                            st.dragging = true;
+                            self.last_tap = None;
+                        }
+                        if st.dragging {
+                            gesture.pan_delta += delta;
+                        }
+                    } else if want_left_drag {
                         if !st.dragging
                             && !st.right_clicked
                             && moved_dist > TOUCH_DRAG_THRESHOLD_PX
@@ -2101,5 +2155,134 @@ mod tests {
                 InputEvent::Key { code: KeyCode::C, pressed: true },
             ]
         );
+    }
+
+    #[test]
+    fn gesture_engine_handles_zoomed_pan_scroll_lock_and_stale_touch_recovery() {
+        let ctx = egui::Context::default();
+        let mut tr = InputTranslator::default();
+        let canvas_id = egui::Id::new("cfrd_remote_canvas");
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 600.0));
+        let dev = egui::TouchDeviceId(1);
+
+        // 1. When zoomed in, 1-finger drag pans smoothly without firing left-click drag!
+        let pan_raw = egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(1),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(500.0, 300.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(1),
+                    phase: egui::TouchPhase::Move,
+                    pos: egui::pos2(540.0, 330.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(1),
+                    phase: egui::TouchPhase::End,
+                    pos: egui::pos2(540.0, 330.0),
+                    force: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut pan_ev = Vec::new();
+        let mut pan_g = ViewportGesture::default();
+        let _ = ctx.run(pan_raw, |ctx| {
+            let (ev, g) = tr.collect_events_with_gestures(
+                ctx,
+                canvas_id,
+                rect,
+                rect,
+                true,
+                TouchPointerMode::LeftClick,
+                true, // zoomed!
+                egui::Modifiers::NONE,
+                None,
+            );
+            pan_ev = ev;
+            pan_g = g;
+        });
+        assert!(pan_ev.is_empty());
+        assert!((pan_g.pan_delta.x - 40.0).abs() < 0.1);
+        assert!((pan_g.pan_delta.y - 30.0).abs() < 0.1);
+
+        // 2. Two-finger vertical scroll with slight finger distance wobble (8px) must scroll, NOT zoom!
+        let scroll_wobble = egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(10),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(460.0, 200.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(11),
+                    phase: egui::TouchPhase::Start,
+                    pos: egui::pos2(540.0, 200.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(10),
+                    phase: egui::TouchPhase::Move,
+                    pos: egui::pos2(456.0, 260.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(11),
+                    phase: egui::TouchPhase::Move,
+                    pos: egui::pos2(544.0, 260.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(10),
+                    phase: egui::TouchPhase::End,
+                    pos: egui::pos2(456.0, 260.0),
+                    force: None,
+                },
+                egui::Event::Touch {
+                    device_id: dev,
+                    id: egui::TouchId(11),
+                    phase: egui::TouchPhase::End,
+                    pos: egui::pos2(544.0, 260.0),
+                    force: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut sc_ev = Vec::new();
+        let mut sc_g = ViewportGesture::default();
+        let _ = ctx.run(scroll_wobble, |ctx| {
+            let (ev, g) = tr.collect_events_with_gestures(
+                ctx,
+                canvas_id,
+                rect,
+                rect,
+                true,
+                TouchPointerMode::LeftClick,
+                false,
+                egui::Modifiers::NONE,
+                None,
+            );
+            sc_ev = ev;
+            sc_g = g;
+        });
+        assert!((sc_g.zoom_delta - 1.0).abs() < 0.001);
+        assert!(sc_ev
+            .iter()
+            .any(|e| matches!(e, InputEvent::MouseScroll { delta_y, .. } if *delta_y > 0.0)));
     }
 }

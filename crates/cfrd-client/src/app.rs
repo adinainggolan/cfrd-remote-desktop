@@ -54,6 +54,145 @@ enum ConnectionState {
     },
 }
 
+struct SessionTabState {
+    id: u64,
+    server_url: String,
+    password: String,
+    connection_mode: ConnectionMode,
+    cf_access_client_id: String,
+    cf_access_client_secret: String,
+    profile_name_draft: String,
+
+    state: ConnectionState,
+    status_message: Option<String>,
+    is_error: bool,
+
+    cmd_tx: Option<mpsc::UnboundedSender<NetworkCommand>>,
+    event_rx: mpsc::UnboundedReceiver<NetworkEvent>,
+    event_tx: mpsc::UnboundedSender<NetworkEvent>,
+    frame_queue: FrameQueue,
+    texture: Option<egui::TextureHandle>,
+    frame_size: (usize, usize),
+
+    rtt_ms: Option<u64>,
+    fps_counter: u32,
+    bytes_counter: usize,
+    stats_window_start: Instant,
+    current_fps: f32,
+    current_kbps: f32,
+
+    view_zoom: f32,
+    view_pan: egui::Vec2,
+
+    remote_locked: bool,
+    lock_message: String,
+    ubuntu_password: String,
+    unlock_in_progress: bool,
+    unlock_feedback: Option<(bool, String)>,
+
+    was_authenticated_once: bool,
+    reconnect_attempt: u32,
+    next_reconnect_at: Option<Instant>,
+
+    last_sent_viewport: Option<(u32, u32)>,
+    pending_viewport: Option<((u32, u32), Instant)>,
+
+    clipboard_editor_text: String,
+    last_synced_clipboard: String,
+    clipboard_notice: Option<String>,
+
+    remote_dir: String,
+    remote_parent: Option<String>,
+    remote_entries: Vec<FileEntry>,
+    remote_list_error: Option<String>,
+    remote_list_loading: bool,
+    transfers: Vec<TransferStatus>,
+}
+
+impl SessionTabState {
+    fn new_blank(id: u64, default_mode: ConnectionMode) -> Self {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        Self {
+            id,
+            server_url: String::new(),
+            password: String::new(),
+            connection_mode: default_mode,
+            cf_access_client_id: String::new(),
+            cf_access_client_secret: String::new(),
+            profile_name_draft: String::new(),
+            state: ConnectionState::Disconnected,
+            status_message: None,
+            is_error: false,
+            cmd_tx: None,
+            event_rx,
+            event_tx,
+            frame_queue: Arc::new(Mutex::new(Vec::new())),
+            texture: None,
+            frame_size: (0, 0),
+            rtt_ms: None,
+            fps_counter: 0,
+            bytes_counter: 0,
+            stats_window_start: Instant::now(),
+            current_fps: 0.0,
+            current_kbps: 0.0,
+            view_zoom: 1.0,
+            view_pan: egui::Vec2::ZERO,
+            remote_locked: false,
+            lock_message: String::new(),
+            ubuntu_password: String::new(),
+            unlock_in_progress: false,
+            unlock_feedback: None,
+            was_authenticated_once: false,
+            reconnect_attempt: 0,
+            next_reconnect_at: None,
+            last_sent_viewport: None,
+            pending_viewport: None,
+            clipboard_editor_text: String::new(),
+            last_synced_clipboard: String::new(),
+            clipboard_notice: None,
+            remote_dir: String::new(),
+            remote_parent: None,
+            remote_entries: Vec::new(),
+            remote_list_error: None,
+            remote_list_loading: false,
+            transfers: Vec::new(),
+        }
+    }
+
+    fn tab_label(&self, lang: Language) -> String {
+        match &self.state {
+            ConnectionState::Connected { hostname, .. } if !hostname.trim().is_empty() => {
+                hostname.clone()
+            }
+            _ => {
+                if !self.profile_name_draft.trim().is_empty() {
+                    self.profile_name_draft.trim().to_string()
+                } else if !self.server_url.trim().is_empty() {
+                    self.server_url
+                        .trim()
+                        .trim_start_matches("wss://")
+                        .trim_start_matches("ws://")
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .split('/')
+                        .next()
+                        .unwrap_or("Server")
+                        .to_string()
+                } else {
+                    lang.tr("Sesi Baru", "New Session", "新会话").to_string()
+                }
+            }
+        }
+    }
+
+    fn disconnect_quietly(&mut self) {
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(NetworkCommand::Disconnect);
+        }
+        self.state = ConnectionState::Disconnected;
+    }
+}
+
 pub struct CfrdApp {
     rt: tokio::runtime::Runtime,
     profile: ClientProfile,
@@ -159,10 +298,16 @@ pub struct CfrdApp {
     last_sent_viewport: Option<(u32, u32)>,
     pending_viewport: Option<((u32, u32), Instant)>,
 
-    // GitHub Auto-Update, About Developer & Bug Reporter panels
+    // Multi-Tab Session Manager (connect & switch between multiple servers simultaneously)
+    active_tab_id: u64,
+    next_tab_id: u64,
+    bg_sessions: Vec<SessionTabState>,
+
+    // GitHub Auto-Update, About Developer, Usage Guide & Bug Reporter panels
     update_state: Arc<Mutex<UpdateCheckState>>,
     update_banner_dismissed: bool,
     show_about_panel: bool,
+    show_guide_panel: bool,
     show_bug_report_panel: bool,
     bug_title: String,
     bug_description: String,
@@ -273,9 +418,13 @@ impl CfrdApp {
             dpad_dragging: false,
             last_sent_viewport: None,
             pending_viewport: None,
+            active_tab_id: 1,
+            next_tab_id: 2,
+            bg_sessions: Vec::new(),
             update_state: Arc::new(Mutex::new(UpdateCheckState::Idle)),
             update_banner_dismissed: false,
             show_about_panel: false,
+            show_guide_panel: false,
             show_bug_report_panel: false,
             bug_title: String::new(),
             bug_description: String::new(),
@@ -511,6 +660,578 @@ impl CfrdApp {
                 .to_string(),
             );
         }
+    }
+
+    fn active_tab_label(&self) -> String {
+        let lang = self.profile.language;
+        match &self.state {
+            ConnectionState::Connected { hostname, .. } if !hostname.trim().is_empty() => {
+                hostname.clone()
+            }
+            _ => {
+                if !self.profile_name_draft.trim().is_empty() {
+                    self.profile_name_draft.trim().to_string()
+                } else if !self.profile.server_url.trim().is_empty() {
+                    self.profile
+                        .server_url
+                        .trim()
+                        .trim_start_matches("wss://")
+                        .trim_start_matches("ws://")
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .split('/')
+                        .next()
+                        .unwrap_or("Server")
+                        .to_string()
+                } else {
+                    lang.tr("Sesi Baru", "New Session", "新会话").to_string()
+                }
+            }
+        }
+    }
+
+    fn swap_active_with_bg(&mut self, bg_idx: usize) {
+        if bg_idx >= self.bg_sessions.len() {
+            return;
+        }
+        // Release any held keys on current session before leaving it
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(NetworkCommand::Input(InputEvent::ReleaseAllKeys));
+        }
+        self.input_translator.reset();
+        self.sticky_ctrl = false;
+        self.sticky_shift = false;
+        self.sticky_alt = false;
+        self.show_quick_type = false;
+
+        let bg = &mut self.bg_sessions[bg_idx];
+        std::mem::swap(&mut self.active_tab_id, &mut bg.id);
+        std::mem::swap(&mut self.profile.server_url, &mut bg.server_url);
+        std::mem::swap(&mut self.password, &mut bg.password);
+        std::mem::swap(&mut self.profile.connection_mode, &mut bg.connection_mode);
+        std::mem::swap(&mut self.profile.cf_access_client_id, &mut bg.cf_access_client_id);
+        std::mem::swap(&mut self.cf_access_client_secret, &mut bg.cf_access_client_secret);
+        std::mem::swap(&mut self.profile_name_draft, &mut bg.profile_name_draft);
+
+        std::mem::swap(&mut self.state, &mut bg.state);
+        std::mem::swap(&mut self.status_message, &mut bg.status_message);
+        std::mem::swap(&mut self.is_error, &mut bg.is_error);
+
+        std::mem::swap(&mut self.cmd_tx, &mut bg.cmd_tx);
+        std::mem::swap(&mut self.event_rx, &mut bg.event_rx);
+        std::mem::swap(&mut self.event_tx, &mut bg.event_tx);
+        std::mem::swap(&mut self.frame_queue, &mut bg.frame_queue);
+        std::mem::swap(&mut self.texture, &mut bg.texture);
+        std::mem::swap(&mut self.frame_size, &mut bg.frame_size);
+
+        std::mem::swap(&mut self.rtt_ms, &mut bg.rtt_ms);
+        std::mem::swap(&mut self.fps_counter, &mut bg.fps_counter);
+        std::mem::swap(&mut self.bytes_counter, &mut bg.bytes_counter);
+        std::mem::swap(&mut self.stats_window_start, &mut bg.stats_window_start);
+        std::mem::swap(&mut self.current_fps, &mut bg.current_fps);
+        std::mem::swap(&mut self.current_kbps, &mut bg.current_kbps);
+
+        std::mem::swap(&mut self.view_zoom, &mut bg.view_zoom);
+        std::mem::swap(&mut self.view_pan, &mut bg.view_pan);
+
+        std::mem::swap(&mut self.remote_locked, &mut bg.remote_locked);
+        std::mem::swap(&mut self.lock_message, &mut bg.lock_message);
+        std::mem::swap(&mut self.ubuntu_password, &mut bg.ubuntu_password);
+        std::mem::swap(&mut self.unlock_in_progress, &mut bg.unlock_in_progress);
+        std::mem::swap(&mut self.unlock_feedback, &mut bg.unlock_feedback);
+
+        std::mem::swap(&mut self.was_authenticated_once, &mut bg.was_authenticated_once);
+        std::mem::swap(&mut self.reconnect_attempt, &mut bg.reconnect_attempt);
+        std::mem::swap(&mut self.next_reconnect_at, &mut bg.next_reconnect_at);
+
+        std::mem::swap(&mut self.last_sent_viewport, &mut bg.last_sent_viewport);
+        std::mem::swap(&mut self.pending_viewport, &mut bg.pending_viewport);
+
+        std::mem::swap(&mut self.clipboard_editor_text, &mut bg.clipboard_editor_text);
+        std::mem::swap(&mut self.last_synced_clipboard, &mut bg.last_synced_clipboard);
+        std::mem::swap(&mut self.clipboard_notice, &mut bg.clipboard_notice);
+
+        std::mem::swap(&mut self.remote_dir, &mut bg.remote_dir);
+        std::mem::swap(&mut self.remote_parent, &mut bg.remote_parent);
+        std::mem::swap(&mut self.remote_entries, &mut bg.remote_entries);
+        std::mem::swap(&mut self.remote_list_error, &mut bg.remote_list_error);
+        std::mem::swap(&mut self.remote_list_loading, &mut bg.remote_list_loading);
+        std::mem::swap(&mut self.transfers, &mut bg.transfers);
+
+        self.show_cf_access = !self.profile.cf_access_client_id.trim().is_empty();
+        // Force fresh viewport sync when returning to a connected tab
+        self.last_sent_viewport = None;
+    }
+
+    fn open_new_session_tab(&mut self) {
+        let new_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let blank = SessionTabState::new_blank(new_id, self.profile.connection_mode);
+        self.bg_sessions.push(blank);
+        let idx = self.bg_sessions.len() - 1;
+        self.swap_active_with_bg(idx);
+        self.hud_hidden = false;
+    }
+
+    fn close_session_tab(&mut self, tab_id: u64, ctx: &egui::Context) {
+        if tab_id == self.active_tab_id {
+            if self.fullscreen && self.bg_sessions.is_empty() {
+                self.set_fullscreen(ctx, false);
+            }
+            self.disconnect();
+            if !self.bg_sessions.is_empty() {
+                let last_idx = self.bg_sessions.len() - 1;
+                self.swap_active_with_bg(last_idx);
+                let mut closed = self.bg_sessions.remove(last_idx);
+                closed.disconnect_quietly();
+            }
+        } else if let Some(pos) = self.bg_sessions.iter().position(|t| t.id == tab_id) {
+            let mut closed = self.bg_sessions.remove(pos);
+            closed.disconnect_quietly();
+        }
+    }
+
+    fn poll_background_sessions(&mut self) {
+        for bg in &mut self.bg_sessions {
+            // Keep background frame queue bounded so inactive tabs use negligible memory
+            if let Ok(mut q) = bg.frame_queue.lock() {
+                if q.len() > 2 {
+                    let latest = q.pop();
+                    q.clear();
+                    if let Some(item) = latest {
+                        q.push(item);
+                    }
+                }
+            }
+            while let Ok(ev) = bg.event_rx.try_recv() {
+                match ev {
+                    NetworkEvent::Connecting(url) => {
+                        bg.state = ConnectionState::Connecting(url);
+                    }
+                    NetworkEvent::Connected {
+                        hostname,
+                        display_backend,
+                        width,
+                        height,
+                    } => {
+                        bg.state = ConnectionState::Connected {
+                            hostname,
+                            display_backend,
+                        };
+                        bg.frame_size = (width as usize, height as usize);
+                        bg.status_message = None;
+                        bg.is_error = false;
+                        bg.was_authenticated_once = true;
+                        bg.reconnect_attempt = 0;
+                        bg.next_reconnect_at = None;
+                    }
+                    NetworkEvent::FrameReady { compressed_bytes } => {
+                        bg.fps_counter += 1;
+                        bg.bytes_counter += compressed_bytes;
+                        let elapsed = bg.stats_window_start.elapsed().as_secs_f32();
+                        if elapsed >= 1.0 {
+                            bg.current_fps = bg.fps_counter as f32 / elapsed;
+                            bg.current_kbps = (bg.bytes_counter as f32 / 1024.0) / elapsed;
+                            bg.fps_counter = 0;
+                            bg.bytes_counter = 0;
+                            bg.stats_window_start = Instant::now();
+                        }
+                    }
+                    NetworkEvent::RttMs(ms) => {
+                        bg.rtt_ms = Some(ms);
+                    }
+                    NetworkEvent::SessionState { locked, message } => {
+                        bg.remote_locked = locked;
+                        bg.lock_message = message;
+                    }
+                    NetworkEvent::UnlockResult { ok, message } => {
+                        bg.unlock_in_progress = false;
+                        bg.unlock_feedback = Some((ok, message));
+                        if ok {
+                            bg.remote_locked = false;
+                        }
+                    }
+                    NetworkEvent::ClipboardReceived(text) => {
+                        bg.last_synced_clipboard = text.clone();
+                        bg.clipboard_editor_text = text;
+                    }
+                    NetworkEvent::FileList {
+                        path,
+                        parent_path,
+                        entries,
+                        error,
+                    } => {
+                        bg.remote_dir = path;
+                        bg.remote_parent = parent_path;
+                        bg.remote_entries = entries;
+                        bg.remote_list_error = error;
+                        bg.remote_list_loading = false;
+                    }
+                    NetworkEvent::TransferProgress {
+                        transfer_id,
+                        is_upload,
+                        file_name,
+                        transferred,
+                        total,
+                        done,
+                        saved_path,
+                        error,
+                    } => {
+                        if let Some(tr) = bg
+                            .transfers
+                            .iter_mut()
+                            .find(|t| t.transfer_id == transfer_id)
+                        {
+                            tr.transferred = transferred;
+                            tr.total = total;
+                            tr.done = done;
+                            tr.saved_path = saved_path;
+                            tr.error = error;
+                        } else {
+                            bg.transfers.push(TransferStatus {
+                                transfer_id,
+                                is_upload,
+                                file_name,
+                                transferred,
+                                total,
+                                done,
+                                saved_path,
+                                error,
+                            });
+                        }
+                    }
+                    NetworkEvent::Notice(msg) => {
+                        bg.status_message = Some(msg);
+                    }
+                    NetworkEvent::Disconnected {
+                        reason,
+                        auth_rejected,
+                        user_requested,
+                    } => {
+                        bg.state = ConnectionState::Disconnected;
+                        bg.cmd_tx = None;
+                        bg.remote_locked = false;
+                        bg.status_message = Some(reason);
+                        bg.is_error = !user_requested;
+                        if auth_rejected || user_requested {
+                            bg.was_authenticated_once = false;
+                            bg.next_reconnect_at = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_session_tab_bar(&mut self, ctx: &egui::Context) {
+        let is_connected = matches!(self.state, ConnectionState::Connected { .. });
+        if self.bg_sessions.is_empty() || (is_connected && self.hud_hidden) {
+            return;
+        }
+        let lang = self.profile.language;
+        let mut switch_to_id: Option<u64> = None;
+        let mut close_id: Option<u64> = None;
+        let mut open_new = false;
+
+        // Collect tab summaries ordered by creation id for stable tab order
+        let mut tabs: Vec<(u64, String, egui::Color32, bool)> =
+            Vec::with_capacity(self.bg_sessions.len() + 1);
+        let state_dot = |st: &ConnectionState| -> egui::Color32 {
+            match st {
+                ConnectionState::Connected { .. } => egui::Color32::from_rgb(76, 217, 100),
+                ConnectionState::Connecting(_) => egui::Color32::from_rgb(245, 185, 65),
+                ConnectionState::Disconnected => egui::Color32::from_gray(140),
+            }
+        };
+        tabs.push((
+            self.active_tab_id,
+            self.active_tab_label(),
+            state_dot(&self.state),
+            true,
+        ));
+        for bg in &self.bg_sessions {
+            tabs.push((bg.id, bg.tab_label(lang), state_dot(&bg.state), false));
+        }
+        tabs.sort_by_key(|(id, _, _, _)| *id);
+
+        egui::TopBottomPanel::top("cfrd_session_tabs")
+            .exact_height(28.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(18, 22, 30))
+                    .inner_margin(egui::Margin::symmetric(6.0, 2.0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("cfrd_session_tabs_scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+                            for (id, label, dot_color, is_active) in tabs {
+                                let bg_col = if is_active {
+                                    egui::Color32::from_rgb(35, 58, 92)
+                                } else {
+                                    egui::Color32::from_rgb(26, 32, 44)
+                                };
+                                egui::Frame::none()
+                                    .fill(bg_col)
+                                    .rounding(egui::Rounding::same(6.0))
+                                    .inner_margin(egui::Margin::symmetric(7.0, 2.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+                                            ui.label(egui::RichText::new("●").color(dot_color).small());
+                                            let short: String = label.chars().take(20).collect();
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new(short)
+                                                            .small()
+                                                            .strong()
+                                                            .color(if is_active {
+                                                                egui::Color32::WHITE
+                                                            } else {
+                                                                egui::Color32::from_gray(195)
+                                                            }),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .clicked()
+                                                && !is_active
+                                            {
+                                                switch_to_id = Some(id);
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("×")
+                                                            .small()
+                                                            .color(egui::Color32::from_gray(170)),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                close_id = Some(id);
+                                            }
+                                        });
+                                    });
+                            }
+                            if ui
+                                .small_button(lang.tr("+ Sesi", "+ Tab", "+ 新会话"))
+                                .on_hover_text(lang.tr(
+                                    "Buka tab sesi baru untuk terhubung ke server lain secara bersamaan",
+                                    "Open a new session tab to connect to another server simultaneously",
+                                    "打开新会话标签页以同时连接另一台服务器",
+                                ))
+                                .clicked()
+                            {
+                                open_new = true;
+                            }
+                        });
+                    });
+            });
+
+        if let Some(cid) = close_id {
+            self.close_session_tab(cid, ctx);
+        } else if let Some(tid) = switch_to_id {
+            if let Some(pos) = self.bg_sessions.iter().position(|t| t.id == tid) {
+                self.swap_active_with_bg(pos);
+            }
+        } else if open_new {
+            self.open_new_session_tab();
+        }
+    }
+
+    fn render_guide_panel(&mut self, ctx: &egui::Context, is_mobile_ui: bool) {
+        let lang = self.profile.language;
+        let mut open = self.show_guide_panel;
+        let max_w = if is_mobile_ui {
+            (ctx.screen_rect().width() - 24.0).clamp(260.0, 480.0)
+        } else {
+            540.0
+        };
+        let max_h = (ctx.screen_rect().height() - 96.0).clamp(260.0, 560.0);
+
+        egui::Window::new(lang.tr(
+            "Panduan Penggunaan & Gestur",
+            "Usage & Gesture Guide",
+            "使用说明与手势指南",
+        ))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(max_w)
+        .max_width(max_w)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(max_h)
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(lang.tr(
+                            "1. Gestur Touchscreen (Android / Layar Sentuh)",
+                            "1. Touchscreen Gestures (Android / Touch)",
+                            "1. 触控手势（Android / 触屏设备）",
+                        ))
+                        .size(14.5)
+                        .strong()
+                        .color(egui::Color32::from_rgb(56, 189, 248)),
+                    );
+                    ui.add_space(4.0);
+
+                    let touch_rows: [(&str, &str); 10] = [
+                        (
+                            lang.tr("Ketuk 1 jari", "1-Finger Tap", "单指轻触"),
+                            lang.tr("Klik Kiri (Left Click)", "Left Click", "鼠标左键点击"),
+                        ),
+                        (
+                            lang.tr("Ketuk 2x (1 jari)", "1-Finger Double-Tap", "单指双击"),
+                            lang.tr(
+                                "Double-Click (otomatis tepat di piksel yang sama)",
+                                "Double-Click (auto-snapped to exact pixel)",
+                                "鼠标双击（自动对齐同一像素）",
+                            ),
+                        ),
+                        (
+                            lang.tr("Tahan 1 jari (0,45 dtk)", "1-Finger Long-Press (0.45s)", "单指长按 (0.45秒)"),
+                            lang.tr(
+                                "Klik Kanan (dengan animasi lingkaran indikator)",
+                                "Right Click (with visual ring indicator)",
+                                "鼠标右键（带指示圆环动画）",
+                            ),
+                        ),
+                        (
+                            lang.tr("Ketuk 2 jari", "2-Finger Tap", "双指轻触"),
+                            lang.tr("Klik Kanan instan", "Instant Right Click", "快速右键点击"),
+                        ),
+                        (
+                            lang.tr("Geser 1 jari (Zoom 100%)", "1-Finger Drag (100% Zoom)", "单指拖动（100% 缩放）"),
+                            lang.tr(
+                                "Klik & Tarik (pilih teks, geser jendela, drag-drop)",
+                                "Left-Button Drag (select text, move windows)",
+                                "左键拖拽（选择文本、移动窗口）",
+                            ),
+                        ),
+                        (
+                            lang.tr("Geser 1 jari (Saat Di-Zoom)", "1-Finger Drag (Zoomed In)", "单指拖动（放大状态）"),
+                            lang.tr(
+                                "Geser layar (Pan) dengan halus; ketuk 2x lalu tahan & geser untuk Drag",
+                                "Smoothly pan zoomed view; Double-Tap & Drag for Left-Button Drag",
+                                "平滑移动放大画面；双击后按住拖动可执行左键拖拽",
+                            ),
+                        ),
+                        (
+                            lang.tr("Cubit 2 jari (Pinch)", "2-Finger Pinch", "双指捏合 / 张开"),
+                            lang.tr("Perbesar / perkecil layar (100%–500%)", "Zoom in / out (100%–500%)", "缩放画面（100%–500%）"),
+                        ),
+                        (
+                            lang.tr("Geser 2 jari", "2-Finger Drag", "双指滑动"),
+                            lang.tr(
+                                "Scroll halaman (Zoom 100%) atau Geser layar (saat di-zoom)",
+                                "Smooth page scroll (100% zoom) or Pan (when zoomed)",
+                                "页面滚动（100% 缩放）或平移画面（放大状态）",
+                            ),
+                        ),
+                        (
+                            lang.tr("Ketuk 3 jari", "3-Finger Tap", "三指轻触"),
+                            lang.tr(
+                                "Buka / tutup kotak Ketik Cepat (Keyboard)",
+                                "Toggle Quick-Type Keyboard bar",
+                                "打开 / 关闭快速输入键盘栏",
+                            ),
+                        ),
+                        (
+                            lang.tr("Geser dari tepi atas / Ketuk 4 jari", "Top-Edge Swipe Down / 4-Finger Tap", "顶部下滑 / 四指轻触"),
+                            lang.tr(
+                                "Sembunyikan / munculkan toolbar kontrol",
+                                "Hide / reveal the control toolbar",
+                                "隐藏 / 显示顶部控制工具栏",
+                            ),
+                        ),
+                    ];
+
+                    egui::Grid::new("cfrd_guide_touch_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 5.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for (k, v) in touch_rows {
+                                ui.label(egui::RichText::new(k).strong());
+                                ui.label(v);
+                                ui.end_row();
+                            }
+                        });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(lang.tr(
+                            "2. D-Pad Melayang, Toolbar & Layar Penuh",
+                            "2. Floating D-Pad, Toolbar & Fullscreen",
+                            "2. 悬浮方向键、工具栏与全屏",
+                        ))
+                        .size(14.5)
+                        .strong()
+                        .color(egui::Color32::from_rgb(56, 189, 248)),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(lang.tr(
+                        "• D-Pad Kanan Bawah: tombol panah Atas/Bawah/Kiri/Kanan + OK (Enter). Tarik garis atas D-Pad untuk memindahkannya ke mana saja; ketuk 2x garis atas untuk reset posisi.",
+                        "• Floating D-Pad: Up/Down/Left/Right arrows + Enter. Drag the top handle (or any corner) to move it anywhere; double-tap the top handle to reset position.",
+                        "• 悬浮方向键：上下左右与回车键。拖动顶部横条可任意移动位置；双击顶部横条可复位到右下角。",
+                    ));
+                    ui.label(lang.tr(
+                        "• Tombol Penuh (Fullscreen): menyembunyikan status bar & navigation bar Android agar layar remote tampil penuh dari ujung ke ujung.",
+                        "• Fullscreen button: hides Android status & navigation bars for true edge-to-edge viewing.",
+                        "• 全屏按钮：隐藏 Android 状态栏和底部导航栏，实现沉浸式全屏。",
+                    ));
+                    ui.label(lang.tr(
+                        "• Sembunyikan Toolbar: klik ▲ (atau Ctrl+Shift+H di Desktop). Munculkan lagi dengan ketuk panah kecil di tengah atas / geser dari tepi atas.",
+                        "• Hide Toolbar: click ▲ (or Ctrl+Shift+H on Desktop). Tap the top pull bar or swipe down from the top edge to show it again.",
+                        "• 隐藏工具栏：点击 ▲（桌面按 Ctrl+Shift+H）。点击顶部居中拉手或从顶部下滑即可恢复显示。",
+                    ));
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(lang.tr(
+                            "3. Tips Koneksi, Clipboard & Transfer File",
+                            "3. Connection, Clipboard & File Transfer Tips",
+                            "3. 连接、剪贴板与文件传输提示",
+                        ))
+                        .size(14.5)
+                        .strong()
+                        .color(egui::Color32::from_rgb(56, 189, 248)),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(lang.tr(
+                        "• Jalur Koneksi: pilih Cloudflare Tunnel untuk akses instan dari internet mana saja, atau Tailscale (Direct P2P) untuk kecepatan & latensi paling rendah.",
+                        "• Transport: use Cloudflare Tunnel for zero-setup access anywhere, or Tailscale Direct P2P for lowest latency.",
+                        "• 连接方式：使用 Cloudflare 隧道可随时随地免配置访问，使用 Tailscale 直连可获得最低延迟。",
+                    ));
+                    ui.label(lang.tr(
+                        "• Codec Video: H.264 paling lancar & hemat kuota; Delta Tiles paling tajam untuk membaca teks/coding.",
+                        "• Video Codec: H.264 is smoothest & lowest bandwidth; Delta Tiles delivers razor-sharp text for coding/office work.",
+                        "• 视频编码：H.264 最流畅省流量；Delta Tiles 文字锐利，适合编程和办公。",
+                    ));
+                    ui.label(lang.tr(
+                        "• Multisesi (Tab): klik '+ Sesi' di toolbar untuk membuka tab koneksi ke server lain secara bersamaan tanpa memutus sesi aktif.",
+                        "• Multi-Session Tabs: click '+ Tab' on the toolbar to connect to additional servers simultaneously without disconnecting.",
+                        "• 多会话标签页：点击工具栏上的“+ 新会话”可同时连接其他服务器，无需断开当前会话。",
+                    ));
+                    ui.label(lang.tr(
+                        "• Clipboard & File: klik Clip untuk copy-paste 2 arah; klik File (atau Drag & Drop file ke jendela di Desktop) untuk unggah/unduh file.",
+                        "• Clipboard & Files: click Clip for two-way copy/paste; click Files (or Drag & Drop onto Desktop window) to upload/download.",
+                        "• 剪贴板与文件：点击“剪贴板”可双向复制粘贴；点击“文件”（或在桌面端直接拖拽文件进窗口）即可上传/下载。",
+                    ));
+                });
+        });
+
+        self.show_guide_panel = open;
     }
 
     fn trigger_update_check(&self, ctx: &egui::Context) {
@@ -1910,8 +2631,9 @@ impl CfrdApp {
                         .color(egui::Color32::GRAY),
                     );
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(((ui.available_width() - 310.0) * 0.5).max(0.0));
+                    ui.horizontal_wrapped(|ui| {
+                        let est_w = if cfg!(target_os = "android") { 330.0 } else { 390.0 };
+                        ui.add_space(((ui.available_width() - est_w) * 0.5).max(0.0));
                         ui.label(
                             egui::RichText::new(self.tr("Bahasa:", "Language:", "语言:"))
                                 .small()
@@ -1930,6 +2652,12 @@ impl CfrdApp {
                             }
                         }
                         ui.separator();
+                        if ui
+                            .button(self.tr("Panduan", "Guide", "指南"))
+                            .clicked()
+                        {
+                            self.show_guide_panel = true;
+                        }
                         if ui
                             .button(self.tr("Tentang", "About", "关于"))
                             .clicked()
@@ -2692,6 +3420,56 @@ impl CfrdApp {
                                     };
                                     ui.colored_label(color, msg);
                                 }
+
+                                ui.add_space(12.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                                let guide_lang = self.profile.language;
+                                egui::CollapsingHeader::new(
+                                    egui::RichText::new(guide_lang.tr(
+                                        "Panduan Cepat Gestur & Kontrol",
+                                        "Quick Gesture & Controls Reference",
+                                        "快速手势与操作说明",
+                                    ))
+                                    .strong(),
+                                )
+                                .default_open(cfg!(target_os = "android"))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(guide_lang.tr(
+                                            "• Ketuk 1 jari = Klik Kiri   |   Ketuk 2x = Double-Click\n\
+                                             • Tahan 1 jari (0,45 dtk) / Ketuk 2 jari = Klik Kanan\n\
+                                             • Geser 1 jari = Drag/Pilih teks (100%) atau Geser layar (saat di-zoom)\n\
+                                             • Cubit 2 jari = Zoom   |   Geser 2 jari = Scroll / Pan\n\
+                                             • Ketuk 3 jari = Keyboard   |   Geser tepi atas / 4 jari = Toolbar\n\
+                                             • D-Pad kanan bawah dapat digeser ke posisi mana saja",
+                                            "• 1-Finger Tap = Left Click   |   Double-Tap = Double-Click\n\
+                                             • Long-Press (0.45s) or 2-Finger Tap = Right Click\n\
+                                             • 1-Finger Drag = Drag/Select (100%) or Pan (when zoomed)\n\
+                                             • 2-Finger Pinch = Zoom   |   2-Finger Drag = Scroll / Pan\n\
+                                             • 3-Finger Tap = Keyboard   |   Top-edge swipe / 4-finger = Toolbar\n\
+                                             • Floating D-Pad can be dragged anywhere on screen",
+                                            "• 单指轻触 = 左键点击   |   单指双击 = 双击\n\
+                                             • 单指长按 (0.45秒) 或双指轻触 = 右键点击\n\
+                                             • 单指拖动 = 拖拽选择（100%）或移动画面（放大时）\n\
+                                             • 双指捏合 = 缩放画面   |   双指滑动 = 滚动 / 平移\n\
+                                             • 三指轻触 = 键盘   |   顶部下滑 / 四指轻触 = 工具栏\n\
+                                             • 右下角悬浮方向键可自由拖动至任意位置",
+                                        ))
+                                        .small()
+                                        .color(egui::Color32::from_gray(195)),
+                                    );
+                                    if ui
+                                        .small_button(guide_lang.tr(
+                                            "Buka Panduan Lengkap...",
+                                            "Open Full Usage Guide...",
+                                            "打开完整使用指南...",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.show_guide_panel = true;
+                                    }
+                                });
                             });
                         });
                 });
@@ -2702,6 +3480,10 @@ impl CfrdApp {
         if self.show_about_panel {
             let is_mobile = cfg!(target_os = "android") || ctx.screen_rect().width() < 760.0;
             self.render_about_panel(ctx, is_mobile);
+        }
+        if self.show_guide_panel {
+            let is_mobile = cfg!(target_os = "android") || ctx.screen_rect().width() < 760.0;
+            self.render_guide_panel(ctx, is_mobile);
         }
         if self.show_bug_report_panel {
             let is_mobile = cfg!(target_os = "android") || ctx.screen_rect().width() < 760.0;
@@ -2800,6 +3582,7 @@ impl CfrdApp {
         let mut settings_dirty = false;
         let mut trigger_disconnect = false;
         let mut trigger_hide_hud = false;
+        let mut trigger_new_tab = false;
         let mut toggle_fullscreen_to: Option<bool> = None;
 
         if !self.hud_hidden {
@@ -2876,39 +3659,7 @@ impl CfrdApp {
 
                                     ui.separator();
 
-                                    // Pointer & Touch modes (merged from bottom touch bar!)
-                                    let lang = self.profile.language;
-                                    ui.selectable_value(
-                                        &mut self.touch_pointer_mode,
-                                        TouchPointerMode::LeftClick,
-                                        lang.tr("Sentuh", "Touch", "触控"),
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.touch_pointer_mode,
-                                        TouchPointerMode::Pan,
-                                        lang.tr("Geser", "Pan", "拖动"),
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.touch_pointer_mode,
-                                        TouchPointerMode::Scroll,
-                                        lang.tr("Scroll", "Scroll", "滚动"),
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.touch_pointer_mode,
-                                        TouchPointerMode::RightClick,
-                                        lang.tr("K.Kanan", "R-Click", "右键"),
-                                    );
-                                    if ui
-                                        .button(self.tr("2xKlik", "2xClick", "双击"))
-                                        .clicked()
-                                    {
-                                        if let Some(tx) = &self.cmd_tx {
-                                            let _ = tx.send(NetworkCommand::DoubleClick);
-                                        }
-                                    }
-
-                                    ui.separator();
-
+                                    // Pure multi-touch gesture engine active (no Touch/Pan/Scroll/R-Click mode clutter!)
                                     // Keyboard, D-Pad & Sticky Modifiers
                                     if ui
                                         .selectable_label(
@@ -3009,6 +3760,33 @@ impl CfrdApp {
                                             let dir = self.remote_dir.clone();
                                             self.request_remote_dir(&dir);
                                         }
+                                    }
+
+                                    if ui
+                                        .button(self.tr("+ Sesi", "+ Tab", "+ 新会话"))
+                                        .on_hover_text(self.tr(
+                                            "Buka tab sesi baru (Multisesi) tanpa memutus server ini",
+                                            "Open a new session tab (Multi-Session) without disconnecting",
+                                            "打开新会话标签页（多会话），不断开当前连接",
+                                        ))
+                                        .clicked()
+                                    {
+                                        trigger_new_tab = true;
+                                    }
+
+                                    if ui
+                                        .selectable_label(
+                                            self.show_guide_panel,
+                                            self.tr("?", "?", "?"),
+                                        )
+                                        .on_hover_text(self.tr(
+                                            "Panduan Penggunaan & Gestur",
+                                            "Usage & Gesture Guide",
+                                            "使用说明与手势指南",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.show_guide_panel = !self.show_guide_panel;
                                     }
 
                                     // Settings / Codec / Language / OS Menu
@@ -3234,6 +4012,17 @@ impl CfrdApp {
                                         ui.separator();
                                         if ui
                                             .button(self.tr(
+                                                "Panduan Penggunaan & Gestur...",
+                                                "Usage & Gesture Guide...",
+                                                "使用说明与手势指南...",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.show_guide_panel = true;
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .button(self.tr(
                                                 "Tentang Developer & Update...",
                                                 "About Developer & Updates...",
                                                 "关于开发者与更新...",
@@ -3303,6 +4092,10 @@ impl CfrdApp {
         }
         if trigger_hide_hud {
             self.toggle_hud_hidden(ctx);
+        }
+        if trigger_new_tab {
+            self.open_new_session_tab();
+            return;
         }
         if settings_dirty {
             self.profile.save();
@@ -3654,6 +4447,9 @@ impl CfrdApp {
         if self.show_about_panel {
             self.render_about_panel(ctx, is_mobile_ui);
         }
+        if self.show_guide_panel {
+            self.render_guide_panel(ctx, is_mobile_ui);
+        }
         if self.show_bug_report_panel {
             self.render_bug_report_panel(ctx, is_mobile_ui);
         }
@@ -3664,6 +4460,7 @@ impl CfrdApp {
             && !self.show_clipboard_panel
             && !self.show_file_panel
             && !self.show_about_panel
+            && !self.show_guide_panel
             && !self.show_bug_report_panel
         {
             if self.hud_hidden {
@@ -3690,6 +4487,7 @@ impl CfrdApp {
         let modal_open = self.show_clipboard_panel
             || self.show_file_panel
             || self.show_about_panel
+            || self.show_guide_panel
             || self.show_bug_report_panel
             || self.dpad_dragging;
         if !self.remote_locked && !modal_open {
@@ -4373,7 +5171,9 @@ impl eframe::App for CfrdApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_text_edit_focused = false;
         self.poll_network_events(ctx);
+        self.poll_background_sessions();
         self.apply_safe_area_panels(ctx);
+        self.render_session_tab_bar(ctx);
 
         match self.state.clone() {
             ConnectionState::Disconnected | ConnectionState::Connecting(_) => {
@@ -4392,5 +5192,8 @@ impl eframe::App for CfrdApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.disconnect();
+        for bg in &mut self.bg_sessions {
+            bg.disconnect_quietly();
+        }
     }
 }
